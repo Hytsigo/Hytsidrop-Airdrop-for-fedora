@@ -67,8 +67,9 @@ fn isolated_ba_queue() {
     let mut state = crate::state::AwdlState::new(SRC, "local".into(), 149, 0);
     state.enable_fixed_radio();
     let counters = crate::introspect::Counters::new();
-    for (wide, writable) in [(false,false), (false,true), (true,false), (true,true),
-                             (true,true), (true,false), (false,true), (false,false)] {
+    let variants = [(false, false, false), (false, true, false), (false, false, true),
+                    (true, false, false), (true, true, false), (true, false, true)];
+    for (wide, writable, refill) in variants.into_iter().chain(variants.into_iter().rev()) {
         let mut budget = UploadBudget::default();
         let mut metrics = crate::rx_metrics::Metrics::new(0);
         let start = Instant::now();
@@ -106,8 +107,10 @@ fn isolated_ba_queue() {
                         TxOutcome::Hold(HoldCause::WouldBlock) => {
                             let events = frame.hold.packet_poll_events(writable, now);
                             // A 4 ms maintenance wake represents a quiet monitor.
-                            let ready = wait(links.packet.as_raw_fd(), events, 4);
-                            if ready & libc::POLLIN != 0 {
+                            let mut fds = [libc::pollfd { fd: links.packet.as_raw_fd(), events, revents: 0 }];
+                            let timer = frame.hold.ba_refill_wait(refill, now);
+                            assert!(poll_tx(&mut fds, 4, timer) >= 0);
+                            if fds[0].revents & libc::POLLIN != 0 {
                                 while links.packet.recv(&mut [0; 2048]).is_ok() {}
                             }
                         }
@@ -125,7 +128,7 @@ fn isolated_ba_queue() {
         assert_eq!(size, if wide { UploadBudget::EFFECTIVE } else { 65536 });
         budget.expire(&links.packet, 0, false);
         assert_eq!(links.packet.send_buffer_bytes().unwrap(), 65536);
-        println!("veth sndbuf={size} writable={writable} eagain={} MB/s={:.3}",
+        println!("veth sndbuf={size} writable={writable} refill={refill} eagain={} MB/s={:.3}",
             qos.send_errors, COUNT as f64 * PAYLOAD as f64 / elapsed / 1e6);
     }
 }

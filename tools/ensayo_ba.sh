@@ -10,6 +10,9 @@ readonly usb=hytsidrop@usb.service radio=wlo1 params=/sys/module/mac80211/parame
 readonly conf=/run/systemd/system/$usb.d
 readonly previous=$conf/99-ht-check.conf override=$conf/zz-ensayo-ba.conf
 readonly previous_filin=/run/hytsidrop-ht-check filin_dst=/usr/local/libexec/hytsidrop/filin
+readonly fast_dir=/usr/local/libexec/hytsidrop/usb-rapido fast_run=/run/hytsidrop-usb-rapido
+readonly fast_conf=/etc/systemd/system/$usb.d/50-usb-rapido.conf selector=/run/hytsidrop-upload-rate
+readonly resume=/run/hytsidrop-ba-restore-fast
 readonly peers=http://127.0.0.1:9930/peers status=http://127.0.0.1:9931/status
 readonly trace_root=/sys/kernel/tracing
 readonly trace_dir=$trace_root/instances/hytsidrop-ensayo-ba
@@ -23,6 +26,7 @@ readonly rtw_release_param=/sys/module/rtw88_core/parameters/awdl_ba_usb_release
 readonly rtw_diag_param=/sys/module/rtw88_core/parameters/awdl_ba_report_diag
 readonly rtw_sgi_helper=ieee80211_awdl_ba_sgi40
 readonly rtw_ba_helper=ieee80211_awdl_ba_txq_operational
+readonly refill_var=HYTSIDROP_TX_BA_REFILL
 readonly window_var=HYTSIDROP_TX_BA_WINDOW
 readonly pollout_var=HYTSIDROP_TX_POLLOUT_QOS_EXPERIMENT
 
@@ -67,11 +71,16 @@ pollout_env_ok() { flag_env_ok "$1" "$2" "$pollout_var"; }
 stock_pollout_env_ok() {
     local pid environment
     pid=$(filin_pid) && environment=$(tr '\0' '\n' < "/proc/$pid/environ") &&
-        pollout_env_ok 0 "$environment" && flag_env_ok 0 "$environment" "$window_var"
+        pollout_env_ok 0 "$environment" && flag_env_ok 0 "$environment" "$window_var" &&
+        flag_env_ok 0 "$environment" "$refill_var"
 }
 
 render_override() {
     printf '[Service]\nEnvironment=HYTSIDROP_TX_BA=1\nBindReadOnlyPaths=\nBindReadOnlyPaths=%s/filin:%s\n' "$state" "$filin_dst"
+    if (( ${3:-0} )); then
+        printf 'ExecStart=\nExecStart=/usr/local/libexec/hytsidrop/start-radio usb\nExecStartPost=\nExecStopPost=\n'
+    fi
+    if (( ${4:-0} )); then printf 'Environment=%s=1\n' "$refill_var"; fi
     if (( ${2:-0} )); then printf 'Environment=%s=1\n' "$window_var"; fi
     if (( $1 )); then printf 'Environment=%s=1\n' "$pollout_var"; fi
 }
@@ -310,9 +319,74 @@ stop_ba_trace() {
     rmdir -- "$trace_dir" || log "BA kernel: instancia desactivada pero no eliminada: $trace_dir" >&2
 }
 
+# USB rápida owns its own transport and drops all /run markers on stop.
+# Never load its driver on top of the BA stack. Restore only after the
+# temporary unit override and the experimental modules have gone away.
+fast_unit() {
+    [[ -f $fast_conf && ! -L $fast_conf && ! -e $previous && ! -L $previous &&
+        -z $(prop "$usb" BindPaths) && -z $(prop "$usb" BindReadOnlyPaths) &&
+        $(prop "$usb" ExecStart) == *"$fast_dir/session start ;"* &&
+        $(prop "$usb" ExecStartPost) == *"$fast_dir/session ready ;"* &&
+        $(prop "$usb" ExecStopPost) == *"$fast_dir/session stop ;"* ]]
+}
+
+fast_session() {
+    local pid
+    fast_unit && usb_ht40_ok && pid=$(filin_pid) &&
+        [[ -f $fast_run/loaded && $(< "$fast_run/id") == "$(prop "$usb" InvocationID)" &&
+           -e /proc/$pid/exe && /proc/$pid/exe -ef $fast_dir/filin &&
+           $(< /sys/class/net/mon0/mtu) == 3900 && $selector -ef $fast_run/selector &&
+           $(< "$selector") == auto:00000 &&
+           $(< /sys/module/rtw88_usb/parameters/awdl_rates) == Y &&
+           $(< /sys/module/rtw88_usb/parameters/awdl_release) == Y &&
+           ! -e /sys/module/rtw88_usb/parameters/awdl_vht80 &&
+           ! -e $fast_run/burst && ! -e $fast_run/data-socket && ! -e $fast_run/return-24 ]]
+}
+
+fast_reference() {
+    fast_session && [[ -f $fast_run/single-ack && ! -L $fast_run/single-ack &&
+        -f $fast_run/retain-pair && ! -L $fast_run/retain-pair ]] &&
+        cmp -s "$fast_run/retain-pair" <(printf 'window\n')
+}
+
+finish_fast() {
+    local logs i
+    [[ -d $resume && ! -L $resume && -f $resume/fast.conf && ! -e $state &&
+       ! -e $override && ! -e $params/ibss_sta_register && ! -e $params/ibss_tx_ba &&
+       ! -e $rtw_param && ! -e $rtw_ht40_param && ! -e $rtw_release_param &&
+       ! -e $rtw_diag_param && ! -e $rtw_sgi_param ]] || die 'Sigue presente el estado BA'
+    fast_unit && cmp -s "$resume/fast.conf" "$fast_conf" &&
+        sha256sum --status -c "$resume/digest" || die 'Cambió la instalación rápida'
+    restore_wifi "$(< "$resume/profile")" || die 'wlo1 no recuperó su ruta'
+    systemctl start "$usb"
+    wait_ready && fast_session && stock_pollout_env_ok || die 'No se recuperó la USB rápida'
+    exec 7<"$selector"
+    flock -xn 7 && idle && fast_session || die 'El selector rápido está en uso'
+    touch "$fast_run/single-ack"
+    printf 'window\n' > "$fast_run/retain-pair"
+    for ((i=0;i<30;i++)); do
+        logs=$(journalctl -q -u "$usb" "_SYSTEMD_INVOCATION_ID=$(prop "$usb" InvocationID)" -o cat --no-pager \
+            --grep='AWDL adaptive (pair window|HT40 single-frame ACK|HT40 retain pair)') || logs=
+        if [[ $logs == *"pair window "*true* && $logs == *"single-frame ACK "*true* &&
+            $logs == *"HT40 retain pair "*true* ]] && fast_reference && route_ok; then
+            rm -rf -- "$resume"
+            log 'Restauración terminada; USB rápida, ventana de pares y ruta normal verificadas.'
+            return
+        fi
+        sleep .2
+    done
+    die 'No se confirmaron los marcadores de la USB rápida'
+}
+
 restore() {
     local failed=0
     [[ $EUID == 0 ]] || die 'La restauración requiere root'
+    if [[ -d $resume && ! -e $state ]]; then
+        exec 9<"$resume"
+        flock -x 9
+        finish_fast
+        return
+    fi
     [[ -d $state ]] || return 0
     exec 9<"$state"
     flock -x 9
@@ -337,6 +411,16 @@ print("BA filin:", json.dumps({"runtime_ms": window["start_ms"], **window["ba_qo
         systemctl daemon-reload || failed=1
         if [[ -e $state/swapping ]]; then
             restore_ba_stack || die 'No se pudo restaurar la pila instalada; reintentar localmente'
+        fi
+        if [[ -f $state/fast.conf ]]; then
+            ((failed == 0)) && fast_unit && ! experimental_stack_loaded ||
+                die 'No se salió de la pila BA; se conserva el estado'
+            if [[ -f $state/created-conf ]]; then rmdir "$conf" || log 'Directorio ocupado, se conserva'; fi
+            # The installed USB loader rejects a live BA state directory.
+            # Keep the recovery files until every live check passes.
+            mv -T -- "$state" "$resume"
+            finish_fast
+            return
         fi
         systemctl start "$usb" || failed=1
         restore_wifi "$(< "$state/profile")" || failed=1
@@ -396,15 +480,15 @@ if report.get("alta") is not True:
 
 main() {
     local mode=${1:-check} script repo ko binary uuid path pid file environment args uid pin
-    local sgi_mode="" expected_sgi=N
-    local ba_window=0 release_mode="" expected_release=N rtw_probe=0 pollout_qos=0 ht40_mcs7=0 rtw_dir rtw_base expect_ht40=N m
+    local sgi_mode="" expected_sgi=N from_fast=0 label_conf=$previous label_bin=$previous_filin
+    local ba_refill=0 ba_window=0 release_mode="" expected_release=N rtw_probe=0 pollout_qos=0 ht40_mcs7=0 rtw_dir rtw_base expect_ht40=N m
     if [[ $mode == restore-auto ]]; then
         [[ -n ${INVOCATION_ID:-} && -f $state/invocation && $(< "$state/invocation") == "$INVOCATION_ID" ]] || return 0
         restore
         return
     fi
     if [[ $mode == restore ]]; then restore; return; fi
-    [[ $mode == check || $mode == run ]] || die 'Uso: ensayo_ba.sh {check | run UID PIN_SHA256} [--rtw88-probe [--pollout-qos | --ht40-mcs7 [(--usb-control | --usb-release) [--sgi-control | --sgi40]] [--ba-window]]] | restore'
+    [[ $mode == check || $mode == run ]] || die 'Uso: ensayo_ba.sh {check | run UID PIN_SHA256} [--from-fast] [--rtw88-probe [--pollout-qos | --ht40-mcs7 [(--usb-control | --usb-release) [--sgi-control | --sgi40]] [--ba-window] [--ba-refill]]] | restore'
     if (( $# )); then shift; fi
     if [[ $mode == run ]]; then
         uid=${1:-} pin=${2:-}
@@ -414,8 +498,10 @@ main() {
     fi
     while (( $# )); do
         case $1 in
+            --from-fast) (( ! from_fast )) || die 'Opción repetida: --from-fast'; from_fast=1 ;;
             --rtw88-probe) (( ! rtw_probe )) || die 'Opción repetida: --rtw88-probe'; rtw_probe=1 ;;
             --pollout-qos) (( ! pollout_qos )) || die 'Opción repetida: --pollout-qos'; pollout_qos=1 ;;
+            --ba-refill) (( ! ba_refill )) || die 'Opción repetida: --ba-refill'; ba_refill=1 ;;
             --ba-window) (( ! ba_window )) || die 'Opción repetida: --ba-window'; ba_window=1 ;;
             --sgi40|--sgi-control)
                 [[ -z $sgi_mode ]] || die 'Selecciona un único modo SGI'
@@ -434,6 +520,8 @@ main() {
     (( ! ba_window || ht40_mcs7 )) || die '--ba-window requiere --ht40-mcs7'
     [[ -z $release_mode || $ht40_mcs7 == 1 ]] || die 'La variante USB requiere --ht40-mcs7'
     [[ -z $sgi_mode || -n $release_mode ]] || die 'SGI requiere --usb-control o --usb-release'
+    [[ $ba_refill == 0 || $release_mode == release ]] || die '--ba-refill requiere --usb-release'
+    [[ $from_fast == 0 || -n $release_mode ]] || die '--from-fast requiere --usb-control o --usb-release'
     script=$(realpath -e -- "$0")
     repo=$(dirname -- "$(dirname -- "$script")")
     ko=$repo/target/diagnostico/ba-experiment/observe/net/mac80211/mac80211.ko
@@ -457,11 +545,23 @@ main() {
         strings "$binary" | grep -F "$window_var" >/dev/null || die 'filin sin soporte para --ba-window'
     fi
     environment=$(prop "$usb" Environment) || die 'No se pudo leer el entorno base de USB'
+    if ((ba_refill)); then
+        grep -aFq "$refill_var" "$binary" || die 'filin sin temporizador BA'
+    fi
+    [[ $environment != *"$refill_var="* ]] || die "$refill_var ya está en USB"
     [[ $environment != *"$window_var="* ]] || die "$window_var ya está en el entorno base de USB"
     [[ $environment != *"$pollout_var="* ]] || die "$pollout_var ya está en el entorno base de USB"
-    [[ ! -e $state && ! -e $trace_dir && ! -e $override && ! -L $override && ! -e $params/ibss_sta_register &&
-       ! -e $params/ibss_tx_ba && ! -e $rtw_param && ! -e $rtw_ht40_param && ! -e $rtw_release_param && ! -e $rtw_diag_param && ! -e $rtw_sgi_param && -f $previous && -x $previous_filin && -x $filin_dst &&
-       -z $(prop "$usb" BindPaths) && $(prop "$usb" BindReadOnlyPaths) == "$previous_filin:$filin_dst:rbind" ]] ||
+    if ((from_fast)); then
+        [[ $EUID == 0 ]] && fast_reference || die 'Se requiere USB rápida en reposo con ventana de pares y permisos de operador'
+        label_conf=$fast_conf
+        label_bin=$fast_dir/filin
+    else
+        [[ -f $previous && -x $previous_filin && $(prop "$usb" BindReadOnlyPaths) == "$previous_filin:$filin_dst:rbind" ]] ||
+            die 'Se requiere el perfil histórico o --from-fast'
+    fi
+    [[ ! -e $resume && ! -e /run/hytsidrop-vht80 && ! -e $state && ! -e $trace_dir && ! -e $override && ! -L $override && ! -e $params/ibss_sta_register &&
+       ! -e $params/ibss_tx_ba && ! -e $rtw_param && ! -e $rtw_ht40_param && ! -e $rtw_release_param && ! -e $rtw_diag_param && ! -e $rtw_sgi_param && -x $filin_dst &&
+       -z $(prop "$usb" BindPaths) ]] ||
         die 'El estado del módulo o los drop-ins difieren del inicial'
     ready || die 'USB o sus procesos locales no están listos'
     if ((ht40_mcs7)); then usb_ht40_ok || die 'La USB no está en 149/HT40+'; fi
@@ -479,7 +579,12 @@ main() {
     mkdir -m 0700 -- "$state"
     printf '%s\n' "$INVOCATION_ID" > "$state/invocation"
     install -m 0600 -- "$script" "$state/rollback.sh"
-    install -m 0600 -- "$previous" "$state/99-original"
+    if ((from_fast)); then
+        install -m 0600 -- "$fast_conf" "$state/fast.conf"
+        sha256sum "$fast_dir/filin" "$fast_dir/session" "$fast_dir/rtw88_usb.ko" > "$state/digest"
+    else
+        install -m 0600 -- "$previous" "$state/99-original"
+    fi
     install -m 0600 -- "$ko" "$state/mac80211.ko"
     if ((rtw_probe)); then
         install -d -m 0700 -- "$state/rtw88"
@@ -496,11 +601,11 @@ main() {
         install -m 0600 -- "$repo/tools/$file" "$state/$file"
     done
     printf '%s\n' "$uuid" > "$state/profile"
-    render_override "$pollout_qos" "$ba_window" > "$state/override.conf"
+    render_override "$pollout_qos" "$ba_window" "$from_fast" "$ba_refill" > "$state/override.conf"
     if [[ $(getenforce) != Disabled ]]; then
         chcon --reference="$(modinfo -n mac80211)" -- "$state/mac80211.ko"
-        chcon --reference="$previous_filin" -- "$state/filin"
-        chcon --reference="$previous" -- "$state/override.conf"
+        chcon --reference="$label_bin" -- "$state/filin"
+        chcon --reference="$label_conf" -- "$state/override.conf"
     fi
     check_artifacts "$state/mac80211.ko" "$state/filin" "$rtw_probe"
     if ((pollout_qos)); then
@@ -508,6 +613,10 @@ main() {
     fi
     # Probe the live interface and compile BPF before breaking either radio.
     tcpdump -i mon0 -y IEEE802_11_RADIO -ddd 'wlan addr2 02:11:22:33:44:55 and wlan addr3 00:25:00:ff:94:73 and (wlan[0] = 0xd0 or wlan[0] = 0x88)' >/dev/null
+    if ((from_fast)); then
+        exec 8<"$selector"
+        flock -xn 8 && fast_reference || die 'USB rápida ocupada o modificada'
+    fi
     idle || die 'Se inició una transferencia antes del corte'
     touch "$state/stopping"
     systemctl stop "$usb"
@@ -535,6 +644,10 @@ main() {
     else
         load_radios
     fi
+    if ((from_fast)) && [[ ! -d $conf ]]; then
+        mkdir -m 0755 "$conf"
+        touch "$state/created-conf"
+    fi
     ln -- "$state/override.conf" "$override"
     systemctl daemon-reload
     [[ $(prop "$usb" BindReadOnlyPaths) == "$state/filin:$filin_dst:rbind" ]] || die 'El bind temporal no es efectivo'
@@ -543,6 +656,10 @@ main() {
     wait_ready || die 'No volvió el servicio USB'
     [[ $(usb_path) == "$path" && $(iw dev awdlibss0 info) == *'channel 149 (5745 MHz)'* ]] || die 'La USB o el canal cambió'
     if ((ht40_mcs7)); then usb_ht40_ok || die 'La USB no volvió en 149/HT40+'; fi
+    if ((from_fast)); then
+        [[ ! -e $fast_run && ! -e $selector && ! -e /sys/module/rtw88_usb/parameters/awdl_rates ]] ||
+            die 'La sesión rápida sigue activa durante BA'
+    fi
     pid=$(filin_pid) || die 'No se pudo identificar el filin en ejecución'
     environment=$(tr '\0' '\n' < "/proc/$pid/environ")
     args=$(tr '\0' '\n' < "/proc/$pid/cmdline")
@@ -552,6 +669,8 @@ main() {
         ! grep -E '^HYTSIDROP_VHT80_AP=' <<< "$environment" >/dev/null &&
         ! grep -E '^--tx-retransmits([=]|$)' <<< "$args" >/dev/null &&
         grep -Fx -- '-F' <<< "$args" >/dev/null || die 'El binario o el perfil de filin no coincide con el ensayo'
+    flag_env_ok "$ba_refill" "$environment" "$refill_var" || die 'Temporizador BA inesperado'
+    if ((ba_refill)); then log "BA filin: $refill_var=1 verificado"; fi
     flag_env_ok "$ba_window" "$environment" "$window_var" || die "El valor de $window_var difiere del solicitado"
     if ((ba_window)); then log "BA filin: $window_var=1 verificado"; fi
     pollout_env_ok "$pollout_qos" "$environment" || die "El valor efectivo de $pollout_var no coincide con el ensayo"

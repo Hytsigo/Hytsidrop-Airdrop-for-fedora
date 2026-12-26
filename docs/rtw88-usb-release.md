@@ -31,3 +31,25 @@ python3 tools/check_rtw88_usb_release.py
 Usan `target/diagnostico/{ampdu-driver/linux-7.3.4,ba-experiment/observe,fedora-7.3.4/devel}`. La salida `target/diagnostico/rtw88-usb-release` mantiene la estructura de `rtw88-ba-ht40`. Ambos comandos aceptan el mismo nombre alternativo `rtw88-usb-release-otro` para repetir sin sobrescribir. El símbolo privado `rtw_core_init_awdl_ba_usb_release` separa el nuevo ABI de bus. Usar el conjunto completo de la misma compilación; control con el parámetro desactivado, reversión completa con el conjunto anterior. La herramienta no instala módulos.
 
 Resultado local: Kbuild 7.3.4-100.fc43.x86_64 completó mac80211 y rtw88 (sin BTF por falta de vmlinux). Verificados símbolo core/USB y aplicación inversa. El comprobador extrae el C de selección, marca y rama de callback, simula las dependencias y pasó 3 072 combinaciones, incluidas URB corta y fallida. Con los conteos históricos y suponiendo que los 24 552 HT40 cumplen los filtros adicionales, el C simulado pidió 24 553 informes en control y uno en variante. No se ejecutó el kernel experimental ni se midieron MB/s.
+
+## Ensayo BA desde el perfil rápido de HT40
+
+El 26 de diciembre se incorporó `--from-fast` para iniciar una sesión BA separada sin reinstalar el antiguo montaje 99-ht-check. La base en ejecución requiere single-ack, retención por tiempo, 149/HT40+, MTU 3900 y selector en reposo. El perfil rápido de referencia con notificaciones del selector se compiló en el commit `c857ec5`. El binario del ensayo BA se compila aparte y se monta temporalmente en el servicio. Los controles siguientes comprueban el equipo y los módulos sin iniciar una negociación ni hacer envíos.
+
+```bash
+cargo build --release --locked --offline -p filin-rs
+base=(--from-fast --rtw88-probe --ht40-mcs7)
+sudo bash tools/ensayo_ba.sh check "${base[@]}" --usb-control
+sudo bash tools/ensayo_ba.sh check "${base[@]}" --usb-release
+sudo bash tools/ensayo_ba.sh check "${base[@]}" --usb-release --ba-refill
+```
+
+Los tres controles pasaron en Fedora 43. Para una medición física, el [procedimiento BA](ba-tx-resultado.md) requiere el pin, la evidencia del par y la unidad temporal con restauración. Usar los mismos argumentos en run tras el UID y el pin. El ensayo interrumpe ambas radios mientras cambia la pila. Mantener la misma muestra y comparar primero control y retirada USB. Solo después aislar el efecto del temporizador. La negociación sigue en mac80211 y la retirada temprana solo se aplica si la estación y TID 3 reúnen las condiciones del controlador.
+
+El perfil temporal borra los comandos de inicio y parada de la USB rápida en la unidad de prueba. Al volver, se retiran el montaje y la pila BA, se comprueba la unidad de referencia y se aparta el directorio de ensayo en `/run/hytsidrop-ba-restore-fast` para que el cargador pueda iniciar la USB rápida. Se conservan ahí los datos de recuperación hasta verificar huellas, parámetros, enlace, monitor, selector, perfil de pares y ruta. Si la última fase falla, `sudo bash tools/ensayo_ba.sh restore` la reintenta. Se probó esta fase con dobles de prueba y se ensayaron fallos parciales de carga. La recuperación real desde BA con el perfil nuevo sigue pendiente.
+
+### Reposición de la cola QoS
+
+Con `--usb-release --ba-refill`, filin limita la espera de poll a 1 ms en los primeros 2 ms de saturación y a 2 ms hasta los 10 ms. Después retoma el plazo normal. Solo se activa ante EAGAIN del par vinculado en la ruta QoS. No despierta la cola por falta de disponibilidad AWDL ni solicita POLLOUT adicional. El nuevo intento vuelve a comprobar la disponibilidad. El algoritmo no cambia el tamaño BA negociado, la secuencia ni la política de ACK.
+
+`bash tools/bench_filin_queue.sh` ejercitó 98 304 tramas de datos individuales en veth con orden y contenido comprobados y cero descartes. Con monitor silencioso, espera de control de 4 ms y búfer efectivo de 64 KiB, el control dio 11,057 y 11,039 MB/s. El temporizador dio 13,735 en ambas pasadas. Frente al prototipo de 250 µs se redujeron los EAGAIN de 3052 y 3029 a 783 y 781. Con POLLOUT o 192 KiB la prueba ya rondaba 13,735 MB/s. El temporizador queda desactivado por defecto porque añade reintentos y solo mostró ventaja frente a la espera larga con cola pequeña. La prueba virtual no negocia BA ni mide A-MPDU por aire o rendimiento del teléfono.

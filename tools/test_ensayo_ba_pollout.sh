@@ -61,3 +61,14 @@ for environment in "$baseline" "$pollout_var=0" "$pollout_var=10" "$pollout_var=
 done
 if pollout_env_ok 0 "$pollout_var=1"; then die 'La verificación de control/rollback aceptó la variable'; fi
 printf '%s\n' 'OK: opciones, drop-in y entorno efectivo POLLOUT QoS'
+
+reject 'requiere --usb-control o --usb-release' check --from-fast
+reject 'requiere --usb-release' check --ba-refill --rtw88-probe --ht40-mcs7 --usb-control
+reject 'Opción repetida: --from-fast' check --from-fast --from-fast
+reject 'Opción repetida: --ba-refill' check --ba-refill --ba-refill
+[[ $(main check --from-fast --rtw88-probe --ht40-mcs7 --usb-release --ba-refill) == 'preflight: 1/0/1' ]]
+fast=$(render_override 0 0 1 0)
+[[ $fast == *$'ExecStart=\nExecStart=/usr/local/libexec/hytsidrop/start-radio usb\nExecStartPost=\nExecStopPost=' ]]
+[[ $control != *ExecStart* && $fast != *"$refill_var"* ]]
+[[ $(render_override 0 0 1 1) == "$fast"$'\n'"Environment=$refill_var=1" ]]
+echo 'OK: aislamiento de la USB rápida y temporizador BA opcional'

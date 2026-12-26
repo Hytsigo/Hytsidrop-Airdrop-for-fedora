@@ -6870,6 +6870,8 @@ pub mod runtime {
         let mut ba_peer = None;
         let ba_window = ba_enabled
             && std::env::var("HYTSIDROP_TX_BA_WINDOW").as_deref() == Ok("1");
+        let ba_refill = ba_enabled && !tx_pollout_qos
+            && std::env::var("HYTSIDROP_TX_BA_REFILL").as_deref() == Ok("1");
         let mut ba_budget = UploadBudget::default();
         let depth_switch = (fixed_radio && rtl8821 && tx_retransmits == 0 && !ba_enabled && !external_ap)
             .then(|| std::env::var_os("HYTSIDROP_USB_BURST")).flatten();
@@ -7269,7 +7271,11 @@ pub mod runtime {
             }
             let drain_buffer = !buffered.is_empty() && pending_tx.is_none();
             let poll_timeout_ms = if drain_buffer { 0 } else { announce.poll_timeout_ms(before_poll_us) };
-            let wait = pair_guard.poll_wait(before_poll_us);
+            let wait = pair_guard.poll_wait(before_poll_us).or_else(|| {
+                let frame = pending_tx.as_ref()?;
+                frame.hold.ba_refill_wait(ba_refill && frame.ba_qos && ba_peer == Some(frame.dst),
+                                          before_poll_us)
+            });
             let rc = poll_tx(&mut fds, poll_timeout_ms, wait);
             if rc < 0 {
                 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
@@ -8120,6 +8126,19 @@ pub mod runtime {
             }
         }
 
+        // A short shared socket can release several QoS frames without
+        // crossing POLLOUT's low-water threshold. Refill the TXQ sooner on
+        // a quiet monitor. Never override RX, AWDL availability or BA state.
+        fn ba_refill_wait(&self, enabled: bool, now: u64) -> Option<(u64, bool)> {
+            if !enabled { return None; }
+            let (HoldCause::WouldBlock, since) = self.segment? else { return None };
+            match now.saturating_sub(since) {
+                0..=1999 => Some((1000, false)),
+                2000..=9999 => Some((2000, false)),
+                _ => None,
+            }
+        }
+
         fn packet_poll_events(&self, enabled: bool, now_us: u64) -> libc::c_short {
             if enabled
                 && now_us >= self.pollout_suppressed_until_us
@@ -8151,6 +8170,21 @@ pub mod runtime {
                 self.pollout_suppressed_until_us = now_us.saturating_add(TX_POLLOUT_BACKOFF_US);
             }
         }
+    }
+
+    #[test]
+    fn ba_refill_is_bounded_and_only_for_socket_pressure() {
+        let mut hold = TxHold::default();
+        assert_eq!(hold.ba_refill_wait(true, 0), None);
+        for cause in [HoldCause::Awdl, HoldCause::Other] {
+            hold.segment = Some((cause, 100));
+            assert_eq!(hold.ba_refill_wait(true, 110), None);
+        }
+        hold.segment = Some((HoldCause::WouldBlock, 100));
+        assert_eq!(hold.ba_refill_wait(false, 110), None);
+        assert_eq!(hold.ba_refill_wait(true, 2099), Some((1000, false)));
+        assert_eq!(hold.ba_refill_wait(true, 2100), Some((2000, false)));
+        assert_eq!(hold.ba_refill_wait(true, 10100), None);
     }
 
     fn record_pollout_wake(
