@@ -1,6 +1,6 @@
 #!/usr/bin/bash
 # From the reviewed checkout, in the operator's authorized root session:
-# /usr/bin/bash tools/deploy-filin-pair-baseline.sh [deploy|restore|deploy-window|restore-window]
+# /usr/bin/bash tools/deploy-filin-pair-baseline.sh [deploy|restore|deploy-window|restore-window|deploy-start|restore-start]
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin LC_ALL=C
 umask 077
@@ -42,7 +42,7 @@ starting_flags() {
     absent "$session/burst" && absent "$session/data-socket" && absent "$session/return-24" &&
         [[ -f $marker && ! -L $marker ]] && trusted "$marker" || return 1
     if [[ ! -s $marker ]]; then return 0; fi
-    [[ $action == restore ]] && cmp -s "$marker" <(printf 'window\n')
+    [[ $action == restore || $startup ]] && cmp -s "$marker" <(printf 'window\n')
 }
 profile() {
     local cg p exe var card
@@ -107,7 +107,14 @@ verify_baseline() {
         if [[ ${logs##*$'\n'} == *'single-frame ACK '*true* ]]; then
             idle && variants_off && [[ -f $session/single-ack && ! -L $session/single-ack ]] || return 1
             if [[ $window ]]; then
-                if [[ $wanted == "$expected" && $use_window ]]; then
+                if [[ $startup && $wanted == "$expected" ]]; then
+                    journalctl -q --no-pager -u "$unit" "_SYSTEMD_INVOCATION_ID=$invocation" "_PID=$pid" \
+                        --grep='AWDL upload selector watch active' -o cat | grep -F 'watch active' >/dev/null || {
+                            sleep .2
+                            continue
+                        }
+                fi
+                if [[ ( $wanted == "$expected" || $startup ) && $use_window ]]; then
                     printf 'window\n' > "$session/retain-pair" || return 1
                     match='AWDL adaptive pair window'
                 else
@@ -133,19 +140,28 @@ verify_baseline() {
 }
 
 action=${1:-deploy}
-[[ $# -le 1 && $action =~ ^(deploy|restore)(-window)?$ ]] || die 'Uso: deploy | restore | deploy-window | restore-window'
-window= use_window=
+[[ $# -le 1 && $action =~ ^(deploy|restore)(-window|-start)?$ ]] || die 'Uso: deploy | restore | deploy-window | restore-window | deploy-start | restore-start'
+window= use_window= startup=
+if [[ $action == *-start ]]; then
+    startup=1
+    action=${action%-start}-window
+fi
 if [[ $action == *-window ]]; then
     window=1
     action=${action%-window}
     base=$expected
     expected=31386f0b2161847b667bd99a54d880f8f480d5431902fb8587a862438174a9be
     backup=$fast/filin.before-pair-window
+    if [[ $startup ]]; then
+        base=$expected
+        expected=6631c3e74415e5d02ed640c60e9c96ccf5c7776b5c20aa74be30fae855ca99d5
+        backup=$fast/filin.before-selector-watch
+    fi
 fi
 [[ $EUID == 0 ]] || die 'Ejecutar desde una sesión de operador root autorizada'
 [[ -d $fast && -x $installed ]] && trusted "$fast" && trusted "$installed" || die 'Instalación no confiable'
 profile && lock_selector && idle && starting_flags || die 'USB rápida no verificada o hay actividad'
-if [[ $window && ( $action == deploy || -s $session/retain-pair ) ]]; then use_window=1; fi
+if [[ $window && ( -s $session/retain-pair || ( ! $startup && $action == deploy ) ) ]]; then use_window=1; fi
 [[ -f $session/single-ack && ! -L $session/single-ack ]] || die 'El perfil actual no tiene single-ack'
 for conflict in /run/hytsidrop-usb-rates /run/hytsidrop-ensayo-ba /etc/hytsidrop-usb-rapido.disabled; do
     absent "$conflict" || die "Perfil incompatible: $conflict"

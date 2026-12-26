@@ -6948,6 +6948,9 @@ pub mod runtime {
         let monitor_ifindex = os::netdev::ifindex(&links.monitor_iface);
         let mut usb = UsbTx { ifindex: monitor_ifindex as i32, ..Default::default() };
         let mut last_selector_us = 0;
+        let mut selector_watch = None;
+        let mut selector_dirty = false;
+        let mut watch_retry = 0;
         let mut last_iface_check_us: u64 = 0;
         const IFACE_CHECK_PERIOD_US: u64 = 1_000_000;
 
@@ -6970,9 +6973,17 @@ pub mod runtime {
                 }
             }
 
-            if now_us.wrapping_sub(last_selector_us) >= 100_000 {
+            if selector_dirty || now_us.wrapping_sub(last_selector_us) >= 100_000 {
                 last_selector_us = now_us;
                 if let Some(path) = &selector {
+                    // ExecStartPost can publish the selector after filin starts.
+                    if selector_watch.is_none() && now_us >= watch_retry {
+                        selector_watch = watch_selector(path);
+                        watch_retry = now_us.saturating_add(1_000_000);
+                        if selector_watch.is_some() {
+                            tracing::info!("AWDL upload selector watch active");
+                        }
+                    }
                     if let Some(flag) = &return_switch {
                         let enabled = std::path::Path::new(flag).is_file();
                         if enabled != usb_return_24 {
@@ -7030,7 +7041,7 @@ pub mod runtime {
                         bulk_budget.expire(&links.packet, now_us, active);
                     }
                     if next != upload_rate {
-                        tracing::info!(?next, "AWDL upload rate request");
+                        tracing::info!(?next, notified = selector_dirty, "AWDL upload rate request");
                         if matches!(upload_rate, UploadRate::Adaptive(1..)) {
                             pair_guard.report();
                         }
@@ -7048,6 +7059,7 @@ pub mod runtime {
                         upload_rate = next;
                     }
                 }
+                selector_dirty = false;
             }
             if now_us.wrapping_sub(last_iface_check_us) >= IFACE_CHECK_PERIOD_US {
                 last_iface_check_us = now_us;
@@ -7239,6 +7251,11 @@ pub mod runtime {
                     revents: 0,
                 },
                 usb.pollfd(host_time_us()),
+                libc::pollfd {
+                    fd: selector_watch.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
             ];
             // Only poll the tap if we don't already have a pending frame.
             if pending_tx.is_some() {
@@ -7262,6 +7279,14 @@ pub mod runtime {
             }
             if wait.is_some() && fds[0].revents & libc::POLLOUT != 0 {
                 pair_guard.writable();
+            }
+            if fds[3].revents != 0 {
+                selector_dirty = true;
+                if poll_revents_is_error(fds[3].revents)
+                    || !selector_watch.as_mut().is_some_and(drain_selector)
+                {
+                    selector_watch = None;
+                }
             }
             if poll_revents_is_error(fds[2].revents) { usb.fail(libc::EIO); }
             let usb_ready = fds[2].revents == libc::POLLOUT;
@@ -7615,6 +7640,9 @@ pub mod runtime {
                 }
             }
 
+            // A pwrite and the first TLS records can wake poll together.
+            // Refresh the port before consuming TAP, without delaying RX.
+            if selector_dirty { continue; }
             if fds[1].revents & libc::POLLIN != 0 || drain_buffer {
                 const MAX_TX_BATCH: usize = 32;
                 for _ in 0..MAX_TX_BATCH {
@@ -8358,6 +8386,57 @@ pub mod runtime {
         wait.record(true, 792_000);
         assert!(wait.can_probe(792_250));
         assert_eq!((wait.probes, wait.hits), (21, 1));
+    }
+
+    fn watch_selector(path: &std::ffi::OsStr) -> Option<File> {
+        use std::os::{fd::FromRawFd, unix::ffi::OsStrExt};
+        let name = std::ffi::CString::new(path.as_bytes()).ok()?;
+        // SAFETY: the newly allocated nonblocking fd is owned only by File.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 { return None; }
+        let file = unsafe { File::from_raw_fd(fd) };
+        let mask = libc::IN_MODIFY | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
+        // SAFETY: name is NUL terminated and live for the call.
+        let wd = unsafe { libc::inotify_add_watch(fd, name.as_ptr(), mask) };
+        (wd >= 0).then_some(file)
+    }
+
+    fn drain_selector(file: &mut File) -> bool {
+        // This is a file watch. There are no variable-length child names.
+        // Reopen on replacement, overflow or stale descriptors. Polling the
+        // selector every 100 ms remains the fallback if inotify is unavailable.
+        let mut buf = [0u8; 1024];
+        let size = std::mem::size_of::<libc::inotify_event>();
+        match file.read(&mut buf) {
+            Ok(n) => n != 0 && n % size == 0 && buf[..n].chunks_exact(size).all(|e| {
+                let mask = u32::from_ne_bytes(e[4..8].try_into().unwrap());
+                mask == libc::IN_MODIFY
+            }),
+            Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
+        }
+    }
+
+    #[test]
+    fn selector_wakes_without_waiting_for_periodic_refresh() {
+        use std::os::unix::fs::FileExt;
+        let path = std::env::temp_dir().join(format!("filin-selector-{}", std::process::id()));
+        let token = File::create_new(&path).unwrap();
+        token.write_all_at(b"auto:00000\n", 0).unwrap();
+        let mut watch = watch_selector(path.as_os_str()).unwrap();
+        let mut fds = [libc::pollfd { fd: watch.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+        for n in 0..64 {
+            let port = if n % 2 == 0 { 47321 } else { 0 };
+            token.write_all_at(format!("auto:{port:05}\n").as_bytes(), 0).unwrap();
+            assert_eq!(poll_tx(&mut fds, 50, None), 1);
+            assert!(drain_selector(&mut watch));
+            assert_eq!(UploadRate::parse(&std::fs::read(&path).unwrap()), UploadRate::Adaptive(port));
+            assert_eq!(poll_tx(&mut fds, 0, None), 0);
+        }
+        drop(token);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(poll_tx(&mut fds, 50, None), 1);
+        assert!(!drain_selector(&mut watch));
+        assert!(watch_selector(path.as_os_str()).is_none());
     }
 
     fn poll_tx(fds: &mut [libc::pollfd], poll_timeout_ms: i32, wait: Option<(u64, bool)>) -> i32 {

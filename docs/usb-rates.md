@@ -168,3 +168,11 @@ sudo bash tools/deploy-filin-pair-baseline.sh restore-window
 Los selectores de /run se pierden al reiniciar la USB. Con el binario nuevo y una sesión rápida recién iniciada, usar `baseline`, luego `retain-on` y finalmente `window-on` en el [selector de perfil](../tools/filin-pair-profile.sh). El contenido exacto `window` seguido de salto de línea solicita la variante. El marcador vacío selecciona el control.
 
 Comprobar en el journal el cambio de `AWDL adaptive pair window` antes del siguiente envío manual. En `AWDL adaptive pair totals`, `windowed` cuenta pares retenidos bajo la política nueva, `late_recovered` cuenta aceptaciones después de al menos dos reintentos bloqueados consecutivos y `writable_wakes` cuenta avisos de escritura. Comparar `exhausted / held`, retransmisiones TCP, bytes confirmados el primer segundo y bytes originales divididos por el tiempo hasta HTTP 200. Mantener el mismo teléfono, archivo y posición. Medir también el sentido inverso antes de integrar la rama.
+
+### Resultado real y activación por evento
+
+A las 13:47 del 26 de diciembre, la variante de 2 ms terminó 61 227 027 bytes en 12,551 s con HTTP 200 (4,878 MB/s). Recuperó 10 519 de 11 192 pares retenidos, con 425 agotados y 248 cambios de secuencia. En el primer segundo TCP confirmó 3,18 MB y entre los segundos 2 y 12 promedió 5,16 MB/s. Es una pasada del iPhone 14 estándar. El journal muestra una demora de 50,7 ms entre la solicitud de HT40 y su aplicación.
+
+El cambio siguiente añade inotify al archivo del selector. Si coinciden un cambio de puerto y datos en TAP, filin lee primero el puerto nuevo. Sigue consultando el selector cada 100 ms como respaldo. Ocho activaciones locales con un puerto reservado sin conexión dieron de 0,205 a 0,399 ms desde la escritura hasta el registro de filin (mediana 0,339 ms). Esto prueba la señalización en reposo. Falta medir el primer segundo de una carga real con esta versión.
+
+Para esta compilación, `sudo bash tools/deploy-filin-pair-baseline.sh deploy-start` instala la variante desde la versión de ventana de 2 ms. `sudo bash tools/deploy-filin-pair-baseline.sh restore-start` restaura la compilación previa. Ambos comprueban las huellas fijadas y reinician la USB solo en reposo. La línea de aplicación incluye `notified=true` si el cambio llegó por inotify.
