@@ -72,3 +72,8 @@ fast=$(render_override 0 0 1 0)
 [[ $control != *ExecStart* && $fast != *"$refill_var"* ]]
 [[ $(render_override 0 0 1 1) == "$fast"$'\n'"Environment=$refill_var=1" ]]
 echo 'OK: aislamiento de la USB rápida y temporizador BA opcional'
+[[ $(main check --rx-batch8 --manual) == 'preflight: 0/0/0' ]]
+reject 'Opción repetida: --rx-batch8' check --rx-batch8 --rx-batch8
+[[ $control != *"$rx_var"* ]]
+[[ $(render_override 0 0 0 0 0 0 1) == "$control"$'\n'"Environment=$rx_var=1" ]]
+echo 'OK: selección independiente de lotes de recepción'

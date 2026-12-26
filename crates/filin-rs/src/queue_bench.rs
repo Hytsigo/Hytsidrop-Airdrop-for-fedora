@@ -631,3 +631,55 @@ fn modeled_pair_retention() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires the isolated veth namespace in tools/bench_filin_queue.sh --rx"]
+fn isolated_rx_bursts() {
+    use crate::os::packet::{PacketSocket, RxQueue};
+    assert_eq!(std::env::var("HYTSIDROP_VETH_ONLY").as_deref(), Ok("1"));
+    let mut names: Vec<_> = std::fs::read_dir("/sys/class/net").unwrap()
+        .map(|v| v.unwrap().file_name()).collect();
+    names.sort();
+    assert_eq!(names, ["hytbench0", "hytbench1", "lo"]);
+    let tx = PacketSocket::open_bound("hytbench0").unwrap();
+    let rx = PacketSocket::open_bound("hytbench1").unwrap();
+    // Send bursts before reading to isolate the cost of draining queued packets.
+    // Time only the read loop and verify every sequence separately.
+    for batch in [false, true, true, false, false, true] {
+        let mut queue = RxQueue::new(batch);
+        let mut calls = 0;
+        let mut elapsed = Duration::ZERO;
+        let mut decoded = Duration::ZERO;
+        for base in (0..COUNT).step_by(32) {
+            for index in base..base + 32 {
+                let frame = make_frame(index).radiotap_frame;
+                assert_eq!(tx.send(&frame).unwrap(), frame.len());
+            }
+            let mut received = 0;
+            while received < 32 {
+                let begin = Instant::now();
+                let (buf, len, fetched) = match queue.next(&rx, 32 - received) {
+                    Ok(msg) => msg,
+                    Err(e) if e.errno() == libc::EAGAIN => {
+                        assert_ne!(wait(rx.as_raw_fd(), libc::POLLIN, 500), 0);
+                        continue;
+                    }
+                    Err(e) => panic!("{e:?}"),
+                };
+                elapsed += begin.elapsed();
+                calls += usize::from(fetched > 0);
+                let start = Instant::now();
+                assert_eq!(&buf[12..14], &[0x88, 0xb5]);
+                let (_, frames, _, _) = decapsulate_rx_data(&buf[14..len]).unwrap();
+                decoded += start.elapsed();
+                assert_eq!(frames.len(), 1);
+                assert_eq!(frames[0].bytes, segment(base + received as u32));
+                received += 1;
+            }
+        }
+        let (_, drops) = rx.statistics().unwrap();
+        assert_eq!(drops, 0);
+        eprintln!("batch={batch} frames={COUNT} reads={calls} read_us={} decode_us={} drops={drops}",
+                  elapsed.as_micros(), decoded.as_micros());
+    }
+}

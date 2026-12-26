@@ -99,3 +99,19 @@ El problema persiste aunque los dos ACK sean adyacentes, tengan checksum válido
 El orden serial de 32 bits admite el wrap: `delta = nuevo.wrapping_sub(viejo)` indica avance estricto si `delta != 0 && delta < 0x8000_0000`. Eso no prueba redundancia. Una ventana de 16 bits igual tampoco conserva su borde derecho cuando cambia el ACK. Los timestamps pueden aportar muestras de RTT o intervenir en la validación de segmentos; interpretar parcialmente extensiones, opciones desconocidas o cabeceras truncadas tampoco permite justificar un descarte. Por esas razones no se añadió ningún filtro ni se cambió el tamaño de la cola TAP.
 
 **Siguiente prueba sin suprimir tramas:** en una recepción ya autorizada, mantener 512 KiB efectivos y el mismo perfil, y tomar deltas de `tc -s qdisc show dev awdl0`, `tc -s qdisc show dev mon0`, `tc -s qdisc show dev awdlibss0` y `ip -s link` para esas interfaces junto con las ventanas de `/rx-metrics`. Son consultas de lectura; registrar también si una interfaz no expone cola o estadísticas, sin interpretar la ausencia como cero presión. Si `EAGAIN` sigue dominando sin señales en esas colas, la siguiente medida discriminante es la captura RX en la segunda radio descrita arriba. Si confirma que el retorno ocupa una fracción importante del aire, probar un adaptador que respete la tasa por trama, conservando todos los ACK y su orden. Comparar transferencias repetidas por tiempo, integridad, retransmisiones TCP, inyecciones, `EAGAIN` y retención, con el mismo archivo y el mismo búfer efectivo.
+
+## Lectura de ráfagas en Linux
+
+El [ensayo manual de ida y vuelta](../../docs/ba-tx-resultado.md#prueba-manual-de-ida-y-vuelta-del-26-de-diciembre-de-2026) sirve de control. Para probar la variante añade `--rx-batch8` tanto a `check` como a `run`. El script comprueba `HYTSIDROP_RX_BATCH8=1` en el proceso temporal y su ausencia al restaurar. Omitir el parámetro mantiene `recv`. No se modifica el perfil instalado.
+
+Con la opción activa, `recvmmsg` recoge hasta ocho tramas ya en cola de `mon0` por llamada, en orden y sin esperar a completar un lote. Los ocho espacios de 16 KiB se reutilizan. Se sigue atendiendo un máximo de 32 tramas por turno antes de volver a revisar TAP y los ACK. El límite cuenta tramas por turno y permite atender la radio en otro turno de inmediato. No fija un caudal ni cambia el tamaño de los agregados del iPhone.
+
+En cada ventana de `/rx-metrics`, `monitor.read_calls` cuenta lecturas exitosas del bucle normal, `read_frames` los datagramas obtenidos y `read_max` el mayor lote. Los tres se atribuyen a la ventana del primer datagrama. Los demás pueden procesarse en la siguiente. Para estimar el tamaño medio de lote divide la suma de `read_frames` entre la suma de `read_calls` cuando sea positiva. Se incluye todo el tráfico del monitor. Contrasta también `truncated`, `af_packet_drops`, errores de TAP, esperas del retorno y tiempo de guardado del mismo archivo.
+
+### Ensayo local reproducible
+
+```bash
+bash tools/bench_filin_queue.sh --rx
+```
+
+El 26 de diciembre de 2026 el banco de dos interfaces veth aisladas procesó seis pasadas de 8192 tramas en ráfagas de 32. Verificó cada segmento decapsulado sin descartes del socket. La mediana de tiempo acumulado en las lecturas pasó de 7364 µs (8192 llamadas) a 6799 µs (1024 llamadas). Se excluyen generación, decodificación y escritura de archivos. Una segunda serie de seis pasadas también verificó todas las tramas, con medianas de 7540 y 6304 µs respectivamente. Estos tiempos no permiten predecir la velocidad en Wi-Fi. Para evaluar los 10 MB/s hacen falta recepciones reales y el cociente de bytes guardados entre duración de `/Upload` en segundos y 1 000 000.

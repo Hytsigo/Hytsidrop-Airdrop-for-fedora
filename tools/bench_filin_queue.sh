@@ -3,12 +3,12 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 case ${1:-} in
-    ""|--stack|--pairs) ;;
+    ""|--stack|--pairs|--rx) ;;
     --window) export HYT_PAIR_WINDOW=1; set -- --pairs ;;
     --window-slow) export HYT_PAIR_WINDOW=1 HYT_PAIR_32=1; set -- --pairs ;;
     --window-rx) export HYT_PAIR_WINDOW=1 HYT_PAIR_32=1 HYT_PAIR_RX=1; set -- --pairs ;;
     --slow) export HYT_SLOW=1; set -- --stack ;;
-    *) echo 'Uso: bench_filin_queue.sh [--stack|--slow|--pairs|--window|--window-slow|--window-rx]' >&2; exit 2 ;;
+    *) echo 'Uso: bench_filin_queue.sh [--rx|--stack|--slow|--pairs|--window|--window-slow|--window-rx]' >&2; exit 2 ;;
 esac
 testbin=$(cargo test -p filin-rs --release --offline --lib --no-run --message-format=json |
     python3 -c 'import json,sys
@@ -23,6 +23,10 @@ unshare --user --map-root-user --net --mount --fork bash -ec '
         ip link set "$name" addrgenmode none
         ip link set "$name" mtu 1600 up
     done
+    if [[ ${2:-} == --rx ]]; then
+        HYTSIDROP_VETH_ONLY=1 "$1" --ignored --exact runtime::queue_bench::isolated_rx_bursts --nocapture
+        exit
+    fi
     rate=120
     if [[ ${HYT_PAIR_32:-} == 1 ]]; then rate=32; fi
     if [[ ${HYT_SLOW:-} == 1 ]]; then rate=3; fi

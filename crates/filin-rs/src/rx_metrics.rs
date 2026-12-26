@@ -110,6 +110,9 @@ pub(crate) struct Monitor {
     max_len: usize,
     over_4096: u64,
     truncated: u64,
+    read_calls: u64,
+    read_frames: u64,
+    read_max: usize,
     pub(crate) recv_errors: u64,
     pub(crate) poll_drained: u64,
     pub(crate) parse_or_non_awdl: u64,
@@ -125,6 +128,12 @@ pub(crate) struct Monitor {
 }
 
 impl Monitor {
+    pub(crate) fn note_read(&mut self, fetched: usize) {
+        self.read_calls += u64::from(fetched != 0);
+        self.read_frames += fetched as u64;
+        self.read_max = self.read_max.max(fetched);
+    }
+
     pub(crate) fn complete_frame<'a>(&mut self, buf: &'a [u8], len: usize) -> Option<&'a [u8]> {
         self.frames += 1;
         self.max_len = self.max_len.max(len);

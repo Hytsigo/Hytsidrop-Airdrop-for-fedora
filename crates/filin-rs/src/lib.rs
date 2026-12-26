@@ -6807,7 +6807,8 @@ pub mod runtime {
         );
         let mut announce = AnnounceScheduler::new(host_time_us());
         use crate::rx_metrics::{self, receiver_tcp};
-        let mut wlan_buf = vec![0u8; rx_metrics::RX_CAPACITY];
+        let batch_rx = std::env::var_os("HYTSIDROP_RX_BATCH8").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let mut wlan = os::packet::RxQueue::new(batch_rx);
         introspect.rx_history.reset();
         let mut metrics = rx_metrics::Metrics::new(host_time_us());
         let mut tap_buf = vec![0u8; 2048];
@@ -7308,12 +7309,13 @@ pub mod runtime {
                 consecutive_packet_errors = 0;
                 const MAX_RX_BATCH: usize = 32;
                 let mut wake_announce = false;
-                for _ in 0..MAX_RX_BATCH {
-                    match links.packet.recv(&mut wlan_buf) {
-                        Ok(len) => {
+                for index in 0..MAX_RX_BATCH {
+                    match wlan.next(&links.packet, MAX_RX_BATCH - index) {
+                        Ok((wlan_buf, len, fetched)) => {
                             let now_us = host_time_us();
                             metrics.advance(now_us, &introspect.rx_history, pending_tx.is_some(), || links.packet.statistics().ok());
-                            let Some(raw) = metrics.window.monitor.complete_frame(&wlan_buf, len) else {
+                            metrics.window.monitor.note_read(fetched);
+                            let Some(raw) = metrics.window.monitor.complete_frame(wlan_buf, len) else {
                                 continue;
                             };
                             match rx::parse_action_frame(raw, now_us, &mut bridge) {
@@ -7555,12 +7557,11 @@ pub mod runtime {
                                                 );
                                             }
                                         }
-                                        let ieee80211_preview =
-                                            ieee80211_payload_preview(raw);
+
                                         tracing::trace!(
                                             ?err,
                                             ?data_err,
-                                            %ieee80211_preview,
+                                            ieee80211_preview = %ieee80211_payload_preview(raw),
                                             "ignored wlan frame"
                                         );
                                     }
@@ -7625,9 +7626,10 @@ pub mod runtime {
                 // condition can clear, back off so we never spin, and exit if
                 // it persists past the fatal threshold.
                 consecutive_packet_errors = consecutive_packet_errors.saturating_add(1);
-                let drained = links.packet.recv(&mut wlan_buf);
+                let wlan_buf = wlan.drain_buffer();
+                let drained = links.packet.recv(wlan_buf);
                 if let Ok(len) = drained {
-                    metrics.window.monitor.complete_frame(&wlan_buf, len);
+                    metrics.window.monitor.complete_frame(wlan_buf, len);
                     metrics.window.monitor.poll_drained += 1;
                 }
                 tracing::warn!(
@@ -11029,6 +11031,69 @@ pub mod os {
             fd: OwnedFd,
         }
 
+        const RX_SLOTS: usize = 8;
+
+        /// Reuse fixed storage. Never wait for a full batch or read beyond
+        /// the remaining per-poll budget (TAP and ACKs share this thread).
+        pub(crate) struct RxQueue {
+            slots: Vec<[u8; crate::rx_metrics::RX_CAPACITY]>,
+            lengths: [usize; RX_SLOTS],
+            pending: std::ops::Range<usize>,
+        }
+
+        impl RxQueue {
+            pub(crate) fn new(batch: bool) -> Self {
+                Self {
+                    slots: vec![[0; crate::rx_metrics::RX_CAPACITY]; if batch { RX_SLOTS } else { 1 }],
+                    lengths: [0; RX_SLOTS],
+                    pending: 0..0,
+                }
+            }
+
+            pub(crate) fn drain_buffer(&mut self) -> &mut [u8] {
+                debug_assert!(self.pending.is_empty());
+                &mut self.slots[0]
+            }
+
+            /// Buffer, original length (can exceed capacity), new datagrams fetched.
+            pub(crate) fn next(&mut self, socket: &PacketSocket, budget: usize)
+                -> Result<(&[u8], usize, usize), Error>
+            {
+                assert!(budget > 0);
+                if let Some(i) = self.pending.next() {
+                    return Ok((&self.slots[i], self.lengths[i], 0));
+                }
+                if self.slots.len() == 1 || budget == 1 {
+                    let len = socket.recv(&mut self.slots[0])?;
+                    return Ok((&self.slots[0], len, 1));
+                }
+                let limit = budget.min(RX_SLOTS);
+                // SAFETY: null pointers and zero lengths represent unused optional
+                // address and ancillary buffers. Set each iovec before the syscall.
+                let mut msgs: [libc::mmsghdr; RX_SLOTS] = unsafe { std::mem::zeroed() };
+                let mut iov = [libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }; RX_SLOTS];
+                for (i, slot) in self.slots.iter_mut().take(limit).enumerate() {
+                    iov[i].iov_base = slot.as_mut_ptr().cast();
+                    iov[i].iov_len = slot.len();
+                    msgs[i].msg_hdr.msg_iov = &mut iov[i];
+                    msgs[i].msg_hdr.msg_iovlen = 1;
+                }
+                // SAFETY: the first limit entries point to distinct writable slots.
+                // Storage, headers and iovecs stay live until recvmmsg returns.
+                let rc = unsafe {
+                    libc::recvmmsg(socket.fd.as_raw_fd(), msgs.as_mut_ptr(), limit as _,
+                                   libc::MSG_DONTWAIT | libc::MSG_TRUNC, std::ptr::null_mut())
+                };
+                if rc < 0 { return Err(last_errno()); }
+                if rc == 0 { return Err(Error::Io(libc::EAGAIN)); }
+                for (len, msg) in self.lengths.iter_mut().zip(&msgs[..rc as usize]) {
+                    *len = msg.msg_len as usize;
+                }
+                self.pending = 1..rc as usize;
+                Ok((&self.slots[0], self.lengths[0], rc as usize))
+            }
+        }
+
         impl Error {
             pub(crate) fn errno(&self) -> i32 {
                 match *self {
@@ -11299,6 +11364,38 @@ pub mod os {
                 assert_eq!(sender.send(&datagram).unwrap(), datagram.len());
                 assert_eq!(socket.recv(&mut buf).unwrap(), datagram.len());
                 assert!(buf.iter().all(|&b| b == 0x42));
+            }
+
+            #[test]
+            fn rx_bursts_respect_budget_fifo_and_truncation() {
+                use crate::rx_metrics::RX_CAPACITY;
+                for batch in [false, true] {
+                    let (tx, rx) = std::os::unix::net::UnixDatagram::pair().unwrap();
+                    rx.set_nonblocking(true).unwrap();
+                    let socket = PacketSocket::from_unix_datagram(rx);
+                    let mut queue = RxQueue::new(batch);
+                    for i in 0..36 {
+                        let size = if i == 3 { RX_CAPACITY + 1 } else { i };
+                        tx.send(&vec![i as u8; size]).unwrap();
+                    }
+                    let mut calls = 0;
+                    for i in 0..29 {
+                        let (slot, n, fetched) = queue.next(&socket, 29 - i).unwrap();
+                        calls += usize::from(fetched != 0);
+                        assert_eq!(n, if i == 3 { RX_CAPACITY + 1 } else { i });
+                        assert!(slot[..n.min(slot.len())].iter().all(|&b| b == i as u8));
+                    }
+                    assert_eq!(calls, if batch { 4 } else { 29 });
+                    assert!(queue.pending.is_empty());
+                    for i in 29..36 {
+                        let (slot, n, _) = queue.next(&socket, 32).unwrap();
+                        assert_eq!(&slot[..n], &[i as u8; 36][..i]);
+                    }
+                    assert_eq!(queue.next(&socket, 32).unwrap_err().errno(), libc::EAGAIN);
+                    tx.send(&[77]).unwrap();
+                    let (slot, n, fetched) = queue.next(&socket, 32).unwrap();
+                    assert_eq!((&slot[..n], fetched), (&[77][..], 1));
+                }
             }
 
             #[test]

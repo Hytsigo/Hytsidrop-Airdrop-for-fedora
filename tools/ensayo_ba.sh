@@ -28,6 +28,7 @@ readonly rtw_sgi_helper=ieee80211_awdl_ba_sgi40
 readonly rtw_ba_helper=ieee80211_awdl_ba_txq_operational
 readonly refill_var=HYTSIDROP_TX_BA_REFILL
 readonly batch_var=HYTSIDROP_TX_BA_BATCH10
+readonly rx_var=HYTSIDROP_RX_BATCH8
 readonly start_var=HYTSIDROP_TX_BA_START
 readonly window_var=HYTSIDROP_TX_BA_WINDOW
 readonly pollout_var=HYTSIDROP_TX_POLLOUT_QOS_EXPERIMENT
@@ -73,6 +74,7 @@ pollout_env_ok() { flag_env_ok "$1" "$2" "$pollout_var"; }
 stock_pollout_env_ok() {
     local pid environment
     pid=$(filin_pid) && environment=$(tr '\0' '\n' < "/proc/$pid/environ") &&
+        flag_env_ok 0 "$environment" "$rx_var" &&
         pollout_env_ok 0 "$environment" && flag_env_ok 0 "$environment" "$window_var" &&
         flag_env_ok 0 "$environment" "$refill_var" && flag_env_ok 0 "$environment" "$batch_var"
 }
@@ -84,6 +86,7 @@ render_override() {
     fi
     if (( ${4:-0} )); then printf 'Environment=%s=1\n' "$refill_var"; fi
     if (( ${5:-0} )); then printf 'Environment=%s=1\n' "$batch_var"; fi
+    if (( ${7:-0} )); then printf 'Environment=%s=1\n' "$rx_var"; fi
     if (( ${6:-0} )); then printf 'Environment=%s=1\n' "$start_var"; fi
     if (( ${2:-0} )); then printf 'Environment=%s=1\n' "$window_var"; fi
     if (( $1 )); then printf 'Environment=%s=1\n' "$pollout_var"; fi
@@ -495,8 +498,8 @@ main() {
         return
     fi
     if [[ $mode == restore ]]; then restore; return; fi
-    [[ $mode == check || $mode == run ]] || die 'Uso: ensayo_ba.sh {check | run UID PIN_SHA256} [--from-fast] [--rtw88-probe [--pollout-qos | --ht40-mcs7 [(--usb-control | --usb-release) [--sgi-control | --sgi40]] [--ba-window] [--ba-refill] [--ba-batch10]]] | restore'
-    local video_sha='' manual=0 ba_start=0
+    [[ $mode == check || $mode == run ]] || die 'Uso: ensayo_ba.sh {check | run UID PIN_SHA256} [--from-fast] [--rx-batch8] [--rtw88-probe [--pollout-qos | --ht40-mcs7 [(--usb-control | --usb-release) [--sgi-control | --sgi40]] [--ba-window] [--ba-refill] [--ba-batch10]]] | restore'
+    local video_sha='' manual=0 ba_start=0 rx_batch=0
     if (( $# )); then shift; fi
     if [[ $mode == run ]]; then
         uid=${1:-} pin=${2:-}
@@ -512,6 +515,7 @@ main() {
             --ba-refill) (( ! ba_refill )) || die 'Opción repetida: --ba-refill'; ba_refill=1 ;;
             --ba-batch10) (( ! ba_batch )) || die 'Opción repetida: --ba-batch10'; ba_batch=1 ;;
             --ba-start) (( ! ba_start )) || die 'Opción repetida: --ba-start'; ba_start=1 ;;
+            --rx-batch8) (( ! rx_batch )) || die 'Opción repetida: --rx-batch8'; rx_batch=1 ;;
             --manual) (( ! manual )) || die 'Opción repetida: --manual'; manual=1 ;;
             --video-sha256=*)
                 [[ -z $video_sha && ${1#*=} =~ ^[0-9a-f]{64}$ ]] || die 'SHA-256 de vídeo inválido o repetido'
@@ -562,6 +566,8 @@ main() {
         strings "$binary" | grep -F "$window_var" >/dev/null || die 'filin sin soporte para --ba-window'
     fi
     environment=$(prop "$usb" Environment) || die 'No se pudo leer el entorno base de USB'
+    [[ $environment != *"$rx_var="* ]] || die "$rx_var ya está en USB"
+    if ((rx_batch)); then grep -aFq "$rx_var" "$binary" || die 'filin sin lecturas RX en lote'; fi
     [[ $environment != *"$start_var="* ]] || die "$start_var ya está en USB"
     if ((ba_start)); then grep -aFq "$start_var" "$binary" || die 'filin sin arranque BA'; fi
     if ((ba_batch)); then
@@ -624,7 +630,7 @@ main() {
         install -m 0600 -- "$repo/tools/$file" "$state/$file"
     done
     printf '%s\n' "$uuid" > "$state/profile"
-    render_override "$pollout_qos" "$ba_window" "$from_fast" "$ba_refill" "$ba_batch" "$ba_start" > "$state/override.conf"
+    render_override "$pollout_qos" "$ba_window" "$from_fast" "$ba_refill" "$ba_batch" "$ba_start" "$rx_batch" > "$state/override.conf"
     if [[ $(getenforce) != Disabled ]]; then
         chcon --reference="$(modinfo -n mac80211)" -- "$state/mac80211.ko"
         chcon --reference="$label_bin" -- "$state/filin"
@@ -694,6 +700,8 @@ main() {
         grep -Fx -- '-F' <<< "$args" >/dev/null || die 'El binario o el perfil de filin no coincide con el ensayo'
     flag_env_ok "$ba_refill" "$environment" "$refill_var" || die 'Temporizador BA inesperado'
     flag_env_ok "$ba_batch" "$environment" "$batch_var" || die 'Configuración de lotes BA inesperada'
+    flag_env_ok "$rx_batch" "$environment" "$rx_var" || die 'Configuración de recepción inesperada'
+    if ((rx_batch)); then log "BA filin: $rx_var=1 verificado"; fi
     flag_env_ok "$ba_start" "$environment" "$start_var" || die 'Configuración de arranque BA inesperada'
     if ((ba_refill)); then log "BA filin: $refill_var=1 verificado"; fi
     flag_env_ok "$ba_window" "$environment" "$window_var" || die "El valor de $window_var difiere del solicitado"
