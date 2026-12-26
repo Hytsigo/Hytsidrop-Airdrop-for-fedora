@@ -43,12 +43,19 @@ La instalación normal usa el controlador de Fedora. El [perfil USB rápido](doc
 
 ## Enviar y recibir
 
-Abre **Hytsidrop** desde el menú de aplicaciones o Wofi en modo `drun`. Si la USB está conectada, la primera apertura manual de la sesión intenta activarla. Si la conectas después, pulsa **Activar**.
+Abre **Hytsidrop** desde el menú de aplicaciones o Wofi en modo `drun`. Si la USB está conectada, la primera apertura manual de la sesión intenta activarla. Si la conectas después, enciende **Recibir por AirDrop**. Para cambiar de adaptador, apaga primero ese interruptor. Al seleccionar **Wi-Fi interno** se pide confirmación antes de desconectar la red habitual.
+
+El panel muestra el nombre visible, el canal que comunica la radio y el estado del receptor. En la bandeja puedes consultar el estado, abrir la carpeta o iniciar un envío. Las capturas muestran datos simulados.
+
+<p>
+  <img src="assets/panel.png" width="345" alt="Panel de Hytsidrop con recepción USB y confirmación obligatoria">
+  <img src="assets/recepcion.png" width="345" alt="Progreso de una recepción simulada con velocidad y tiempo restante">
+</p>
 
 ### Del PC al iPhone
 
 1. Desbloquea el iPhone, activa Wi-Fi y Bluetooth y selecciona **Todos durante 10 minutos** en AirDrop.
-2. En Hytsidrop, selecciona **Enviar un archivo**, elige el archivo y comprueba el destinatario.
+2. En Hytsidrop, selecciona **Enviar archivo…**, elige el archivo y comprueba el destinatario.
 3. Acepta el aviso en el teléfono. Espera la confirmación final en el PC antes de retirar el adaptador.
 
 ### Del iPhone al PC
@@ -84,7 +91,9 @@ Si usas la tarjeta interna, sustituye `@usb` por `@internal`. Oculta nombres, di
 
 La velocidad de envío es una media desde el inicio de la carga, descontando la cola TCP pendiente. En recepción se estima sobre el crecimiento de los archivos temporales durante los últimos 20 segundos. Para comparar envíos usa bytes originales divididos por los segundos hasta el HTTP final y por 1 000 000.
 
-En una prueba con el iPhone 14 estándar, el [perfil USB experimental](docs/usb-rates.md) completó 61,23 MB en 15,744 s (3,89 MB/s). En sentido inverso se midieron [8,53 MB/s en una recepción](docs/vht80-rtl8821cu.md) con otra configuración. Son ensayos individuales. Sigue pendiente alcanzar 10 MB/s sostenidos en ambas direcciones. El [banco local](docs/rendimiento-envio-local.md) mide el software sin usar la radio.
+En el [ensayo temporal con lotes de diez](docs/ba-tx-resultado.md#prueba-manual-de-ida-y-vuelta-del-26-de-diciembre-de-2026) se midieron 10,50 MB/s hacia el iPhone 14 estándar y 8,74 MB/s hacia el PC con el mismo tamaño de vídeo. Fue una prueba por sentido. La instalación normal no activa ese controlador. El objetivo de 10 MB/s sostenidos en ambos sentidos sigue pendiente.
+
+La [variante de recepción por lotes](crates/filin-rs/RX-METRICS.md#lectura-de-ráfagas-en-linux) se puede comparar en una red virtual con `bash tools/bench_filin_queue.sh --rx`. Para medir el efecto con un iPhone hay que comparar el tiempo completo de guardado. El panel conserva la ventana móvil de 20 segundos.
 
 El formato CPIO ODC admite menos de 8 GiB por archivo. Para archivos mayores el emisor usa la extensión afio large ASCII (`070727`), cuya interoperabilidad con iOS requiere más pruebas. El receptor admite ambas cabeceras y limita a 32 GiB tanto la entrada, incluida la sobrecarga del protocolo, como los datos descomprimidos del lote.
 

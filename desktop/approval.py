@@ -17,6 +17,20 @@ def clean(s):
     return "".join(c for c in s if c.isprintable())
 
 
+def offer_details(label):
+    # Even a long, multi-file offer must leave both decision buttons visible.
+    scroll = Gtk.ScrolledWindow()
+    scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    scroll.set_max_content_height(124)
+    scroll.set_propagate_natural_height(True)
+    label.set_line_wrap(True)
+    label.set_line_wrap_mode(2)
+    label.set_max_width_chars(42)
+    label.set_justify(Gtk.Justification.CENTER)
+    scroll.add(label)
+    return scroll
+
+
 class Approval:
     def __init__(self, app, box):
         self.app = app
@@ -29,10 +43,7 @@ class Approval:
         self.card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self.card.set_name("incoming")
         self.label = Gtk.Label()
-        self.label.set_line_wrap(True)
-        self.label.set_line_wrap_mode(2)
-        self.label.set_max_width_chars(42)
-        self.card.add(self.label)
+        self.card.add(offer_details(self.label))
         row = Gtk.Box(spacing=10, homogeneous=True)
         for title, yes in [("Rechazar", False), ("Aceptar", True)]:
             b = Gtk.Button(label=title)
@@ -143,10 +154,7 @@ class Approval:
         button.get_style_context().add_class("suggested-action")
         dialog.set_default_response(Gtk.ResponseType.REJECT)
         label = Gtk.Label(label=self.label.get_text(), margin=18)
-        label.set_line_wrap(True)
-        label.set_line_wrap_mode(2)
-        label.set_max_width_chars(42)
-        dialog.get_content_area().add(label)
+        dialog.get_content_area().add(offer_details(label))
         dialog.connect("response", lambda _, response:
                        self.resolve(conn, response == Gtk.ResponseType.ACCEPT))
         dialog.show_all()
@@ -263,7 +271,6 @@ class Approval:
         self.hide_dialog()
         GLib.source_remove(self.timer)
         self.card.hide()
-        self.app.window.resize(460, 360)
         if self.notice is not None:
             self.bus.call(
                 BUS,

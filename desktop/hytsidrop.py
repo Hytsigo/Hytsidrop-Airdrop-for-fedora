@@ -19,7 +19,7 @@ from urllib.request import urlopen
 
 import send
 from approval import Approval
-from gi.repository import Gio, GLib, Gtk
+from gi.repository import Gio, GLib, Gtk, Pango
 from progress import Meter
 
 ROOT = Path("/usr/local/libexec/hytsidrop")
@@ -74,6 +74,23 @@ def status():
     return snapshot()["receiver_name"]
 
 
+def radio_channel():
+    try:
+        with urlopen("http://127.0.0.1:9930/status", timeout=0.2) as response:
+            return json.load(response)["current_channel"]
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def channel_label(channel):
+    if type(channel) is int:
+        if 1 <= channel <= 14:
+            return f"2,4 GHz · {channel}"
+        if 32 <= channel <= 177:
+            return f"5 GHz · {channel}"
+    return "AirDrop"
+
+
 class App(Gtk.Application):
     def __init__(self):
         super().__init__(
@@ -97,7 +114,6 @@ class App(Gtk.Application):
                 return
         self.approval.clear_background()
         self.approval.hide_dialog()
-        self.combo.set_active_id("usb")
         self.window.present()
         if self.first_open:
             self.first_open = False
@@ -112,70 +128,143 @@ class App(Gtk.Application):
         )
         bar = Gtk.HeaderBar(title="Hytsidrop", show_close_button=True)
         w.set_titlebar(bar)
-        w.set_default_size(460, 360)
+        w.set_default_size(444, -1)
+        w.set_resizable(False)
         w.set_name("hytsidrop")
         css = Gtk.CssProvider()
         css.load_from_data(b"""
-        #hytsidrop { background: #000000; color: #ffffff; border-radius: 0 0 20px 20px; }
-        #hytsidrop decoration { border-radius: 20px; box-shadow: none; }
-        #hytsidrop headerbar { background: #000000; border-radius: 20px 20px 0 0; border: none; box-shadow: none; color: #ffffff; }
-        #hytsidrop button { background: #151515; border: 1px solid #333333; color: #ffffff; border-radius: 12px; padding: 9px 13px; box-shadow: none; text-shadow: none; }
-        #hytsidrop button:hover { background: #292929; }
-        #hytsidrop button.suggested-action { background: #94bcff; color: #0b1d38; font-weight: bold; }
-        #hytsidrop button.destructive-action { background: #502637; color: #ffdbe4; }
-        #hytsidrop button:disabled { background: #0c0c0c; color: #858ea3; }
-        #hytsidrop progressbar, #hytsidrop progressbar text { color: #ffffff; font-weight: bold; }
-        #hytsidrop progressbar trough { background: #262626; min-height: 7px; border-radius: 8px; }
-        #hytsidrop progressbar progress { background: #94bcff; min-height: 7px; border-radius: 8px; }
-        #hytsidrop #incoming { background: #111111; border-radius: 16px; padding: 16px; }
+        #hytsidrop { background: #171719; color: #f5f5f7; border-radius: 0 0 16px 16px; }
+        #hytsidrop decoration { border-radius: 16px; box-shadow: none; }
+        #hytsidrop headerbar { background: #1d1d20; color: #fafafa; border: none; border-bottom: 1px solid #303034; border-radius: 16px 16px 0 0; box-shadow: none; min-height: 46px; }
+        #hytsidrop .title { font-weight: bold; }
+        #hytsidrop .panel, #hytsidrop #incoming { background: #222226; border: 1px solid #343438; border-radius: 14px; }
+        #hytsidrop #incoming { padding: 14px; }
+        #hytsidrop .heading { font-size: 16px; font-weight: bold; }
+        #hytsidrop .detail { color: #b1b1ba; font-size: 12px; }
+        #hytsidrop .badge { background: #29292e; border: 1px solid #414146; border-radius: 16px; padding: 3px 10px; color: #c4c4cc; font-size: 12px; font-weight: bold; }
+        #hytsidrop .online { color: #4cde80; }
+        #hytsidrop separator { background: #36363b; min-height: 1px; }
+        #hytsidrop button:not(.titlebutton) { background: #37373c; color: #f5f5f7; border: 1px solid #48484f; border-radius: 9px; padding: 6px 13px; box-shadow: none; text-shadow: none; font-weight: bold; }
+        #hytsidrop button:not(.titlebutton):hover { background: #46464d; }
+        #hytsidrop button.suggested-action { background: #086bd8; border-color: #197eef; color: white; padding: 10px; }
+        #hytsidrop button.suggested-action:hover { background: #0979f2; }
+        #hytsidrop button.destructive-action { color: #ff9898; }
+        #hytsidrop button:disabled:not(.segment) { background: #27272a; border-color: #343438; color: #92929d; }
+        #hytsidrop .segments { background: #111113; border: 1px solid #2c2c30; border-radius: 12px; padding: 3px; }
+        #hytsidrop button.segment { background: transparent; border-color: transparent; color: #aaaab3; }
+        #hytsidrop button.segment:hover { background: #202024; }
+        #hytsidrop button.segment:checked { background: #303035; border-color: #444449; color: #fff; }
+        #hytsidrop switch { background: #47474e; border: 0; border-radius: 16px; padding: 3px; min-width: 42px; min-height: 22px; }
+        #hytsidrop switch:checked { background: #27c85b; }
+        #hytsidrop switch slider { background: #fff; border: none; border-radius: 50%; min-width: 22px; min-height: 22px; box-shadow: 0 1px 3px alpha(black,0.3); }
+        #hytsidrop progressbar trough { background: #393940; min-height: 7px; border: 0; border-radius: 8px; }
+        #hytsidrop progressbar progress { background: #3599ff; min-height: 7px; border: 0; border-radius: 8px; }
         """)
         Gtk.StyleContext.add_provider_for_screen(
             w.get_screen(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
         w.connect("delete-event", self.hide)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin=24)
+
+        def styled(widget, name):
+            widget.get_style_context().add_class(name)
+            return widget
+
+        def label(text="", style=None):
+            item = Gtk.Label(label=text, xalign=0)
+            item.set_line_wrap(True)
+            item.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            item.set_max_width_chars(42)
+            return styled(item, style) if style else item
+
+        def row(parent, title, detail, control, icon=None):
+            line = Gtk.Box(spacing=12, margin=13)
+            if icon:
+                line.add(icon)
+            captions = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            captions.add(label(title, "heading" if icon else None))
+            hint = label(detail, "detail")
+            captions.add(hint)
+            line.pack_start(captions, True, True, 0)
+            control.set_valign(Gtk.Align.CENTER)
+            control.get_accessible().set_name(title)
+            line.pack_end(control, False, False, 0)
+            parent.add(line)
+            return hint
+
+        self.badge = styled(Gtk.Label(label="Sin conexión", valign=Gtk.Align.CENTER), "badge")
+        bar.pack_start(self.badge)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=13, margin=18)
         w.add(box)
+        hero = styled(Gtk.Box(orientation=Gtk.Orientation.VERTICAL), "panel")
+        box.add(hero)
+        self.power = Gtk.Switch()
+        self.power_handler = self.power.connect("state-set", self.toggle_receiver)
+        icon = Gtk.Image.new_from_icon_name("hytsidrop", Gtk.IconSize.DIALOG)
+        icon.set_pixel_size(44)
+        self.identity = row(hero, "Recibir por AirDrop", "Comprobando el receptor…", self.power, icon)
+        self.identity.set_ellipsize(Pango.EllipsizeMode.END)
+        self.identity.set_lines(1)
         self.approval = Approval(self, box)
-        self.progress = Gtk.ProgressBar(show_text=True)
-        self.progress.set_no_show_all(True)
-        box.add(self.progress)
-        threading.Thread(target=self.watch, daemon=True).start()
-        self.state = Gtk.Label(label="Comprobando el receptor…")
+        self.state = label()
+        self.state.set_xalign(0.5)
+        self.state.set_justify(Gtk.Justification.CENTER)
+        self.state.set_no_show_all(True)
         box.add(self.state)
-        self.combo = Gtk.ComboBoxText()
-        for m, label in MODES.items():
-            self.combo.append(m, label)
-        self.combo.connect("changed", self.selected)
-        box.add(self.combo)
-        original = Gtk.CheckButton(label="Preferir originales · HEVC, HDR y HEIC")
-        original.set_active(not COMPAT.exists())
-        original.connect("toggled", self.change_format)
-        box.add(original)
-        self.note = Gtk.Label()
-        self.note.set_line_wrap(True)
-        self.note.set_max_width_chars(48)
-        box.add(self.note)
-        row = Gtk.Box(spacing=8, homogeneous=True)
-        box.add(row)
+        self.progress = Gtk.ProgressBar()
+        self.progress.set_no_show_all(True)
+        self.progress_text = label()
+        self.progress_text.set_xalign(0.5)
+        self.progress_text.set_justify(Gtk.Justification.CENTER)
+        self.progress_text.set_no_show_all(True)
+        box.add(self.progress_text)
+        box.add(self.progress)
 
-        def button(label, fn, parent):
-            b = Gtk.Button(label=label)
-            b.connect("clicked", lambda *_: fn())
-            parent.add(b)
-            return b
+        adapters = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+        box.add(adapters)
+        segments = styled(Gtk.Box(homogeneous=True, spacing=3), "segments")
+        adapters.add(segments)
+        self.radios = {}
+        for mode, title in [("usb", "USB externo"), ("internal", "Wi-Fi interno")]:
+            button = Gtk.RadioButton.new_with_label_from_widget(self.radios.get("usb"), title)
+            button.set_mode(False)
+            button.set_tooltip_text(MODES[mode])
+            button.connect("toggled", lambda b: self.selected() if b.get_active() else None)
+            self.radios[mode] = button
+            segments.add(styled(button, "segment"))
+        self.note = label(style="detail")
+        self.note.set_xalign(0.5)
+        self.note.set_justify(Gtk.Justification.CENTER)
+        adapters.add(self.note)
 
-        self.start = button("Activar", self.enable, row)
-        self.start.get_style_context().add_class("suggested-action")
-        self.stop = button("Desactivar", self.disable, row)
-        self.transfer = button("Enviar un archivo…", self.choose_file, box)
-        button("Abrir Descargas / Hytsidrop", self.folder, box)
+        settings = styled(Gtk.Box(orientation=Gtk.Orientation.VERTICAL), "panel")
+        box.add(settings)
+        folder = Gtk.Button(label="Abrir")
+        folder.connect("clicked", lambda *_: self.folder())
+        row(settings, "Guardar archivos en", "~/Descargas/Hytsidrop", folder)
+        settings.add(Gtk.Separator())
+        original = Gtk.Switch(active=not COMPAT.exists())
+        original.connect("notify::active", lambda widget, _: self.change_format(widget))
+        row(settings, "Preferir originales", "Conservar HEVC, HDR y HEIC", original)
+
+        self.transfer = styled(Gtk.Button(label="Enviar archivo…"), "suggested-action")
+        self.transfer.connect("clicked", lambda *_: self.choose_file())
+        box.add(self.transfer)
+        footer = Gtk.Box(spacing=8)
+        box.add(footer)
+        footer.add(label("Preguntar antes de recibir", "detail"))
+        self.indicator = label(style="detail")
+        footer.pack_end(self.indicator, False, False, 0)
         self.tray = Indicator.Indicator.new(
             "hytsidrop", "hytsidrop", Indicator.IndicatorCategory.APPLICATION_STATUS
         )
         self.tray.set_title("Hytsidrop")
         menu = Gtk.Menu()
+        self.tray_status = Gtk.MenuItem(label="Comprobando…")
+        self.tray_status.set_sensitive(False)
+        menu.append(self.tray_status)
+        menu.append(Gtk.SeparatorMenuItem())
         for label, fn in [
-            ("Hytsidrop", self.activate),
+            ("Mostrar Hytsidrop", self.activate),
             ("Enviar archivo…", self.choose_file),
             ("Abrir carpeta", self.folder),
             ("Desactivar y salir", lambda: self.disable(True)),
@@ -183,6 +272,8 @@ class App(Gtk.Application):
             item = Gtk.MenuItem(label=label)
             item.connect("activate", lambda _, action=fn: action())
             menu.append(item)
+            if fn == self.choose_file:
+                self.tray_send = item
         if (ROOT / "airdropd.sh").exists() and "HYTSIDROP_RX_AGGREGATION" in (
             ROOT / "airdropd.sh"
         ).read_text():
@@ -190,13 +281,14 @@ class App(Gtk.Application):
             test = Gtk.CheckMenuItem.new_with_label("USB · Block Ack experimental")
             test.set_active(flag.exists())
             test.connect("toggled", self.change_aggregation, flag)
-            menu.insert(test, 3)
+            menu.insert(test, 5)
         menu.show_all()
         self.menu = menu
         self.tray.set_menu(menu)
         self.tray.set_status(Indicator.IndicatorStatus.ACTIVE)
         box.show_all()
         bar.show_all()
+        threading.Thread(target=self.watch, daemon=True).start()
 
     def change_aggregation(self, button, flag):
         try:
@@ -230,11 +322,13 @@ class App(Gtk.Application):
             time.sleep(0.6 if self.running else 1)
 
     def display_progress(self, reading):
-        if reading is None:
+        if reading is None or not self.running:
             self.progress.hide()
+            self.progress_text.hide()
             return False
         fraction, label = reading
-        self.progress.set_text(label)
+        self.progress_text.set_text("Recibiendo · " + label)
+        self.progress_text.show()
         if fraction is None:
             self.progress.pulse()
         else:
@@ -251,43 +345,85 @@ class App(Gtk.Application):
             self.quit()
         return True
 
+    def mode(self):
+        return "internal" if self.radios["internal"].get_active() else "usb"
+
+    def message(self, text):
+        self.state.set_text(text)
+        self.state.set_visible(bool(text))
+
+    def toggle_receiver(self, switch, requested):
+        # Keep the physical switch aligned with systemd even after a cancelled
+        # Wi-Fi warning or a refused stop while an upload is still in flight.
+        if not self.busy and requested != bool(self.running):
+            if requested:
+                self.enable()
+            else:
+                self.disable()
+        self.selected()
+        return True
+
     def selected(self, *_):
-        mode = self.combo.get_active_id()
-        if not mode:
-            return
-        iface = adapter(mode)
-        if not iface:
-            text = (
-                "Conecta el adaptador USB. La tarjeta interna seguirá disponible para Internet."
-                if mode == "usb"
-                else "Adaptador interno no disponible."
-            )
-        elif mode == "usb":
-            text = f"{iface}  ·  La tarjeta interna queda libre para Internet."
+        mode = self.mode()
+        available = bool(self.running) or bool(adapter(mode))
+        if mode == "usb":
+            text = ("RTL8821CU · El Wi-Fi interno queda libre para Internet."
+                    if available else "Conecta el adaptador USB RTL8821CU.")
+        elif not available:
+            text = "Wi-Fi interno no disponible."
+        elif self.running:
+            text = "RTL8821CE · Wi-Fi interno dedicado a AirDrop."
         else:
-            text = f"{iface}  ·  Al activarlo perderás la conexión Wi-Fi interna."
+            text = "RTL8821CE · Al activarlo se desconectará el Wi-Fi interno."
         self.note.set_text(text)
-        self.start.set_sensitive(bool(iface) and not self.busy and self.running != mode)
-        self.stop.set_sensitive(bool(self.running) and not self.busy)
+        with self.power.handler_block(self.power_handler):
+            self.power.set_active(bool(self.running))
+            self.power.set_state(bool(self.running))
+        self.power.set_sensitive(available and not self.busy)
+        self.power.set_tooltip_text("Desactivar la recepción" if self.running else "Activar la recepción")
+        for name, button in self.radios.items():
+            button.set_sensitive(not self.busy and (not self.running or name == self.running))
+            button.set_tooltip_text("Desactiva la recepción para cambiar de adaptador."
+                                    if self.running and name != self.running else MODES[name])
         self.transfer.set_sensitive(bool(self.running) and not self.busy)
-        self.combo.set_sensitive(not self.busy)
+        self.tray_send.set_sensitive(self.transfer.get_sensitive())
+
+    def show_receiver(self, name=None, channel=None):
+        ready = name is not None and bool(self.running)
+        if ready:
+            detail = f"Visible como {name}"
+            status = "Activo"
+        elif self.running:
+            detail, status = "Iniciando la radio…", "Iniciando"
+        else:
+            detail, status = "Activa la recepción para compartir", "Inactivo"
+        self.identity.set_text(detail)
+        self.identity.set_tooltip_text(detail)
+        self.indicator.set_text("●  " + status)
+        style = self.indicator.get_style_context()
+        (style.add_class if ready else style.remove_class)("online")
+        self.badge.set_text(channel_label(channel) if ready else status)
+        self.tray_status.set_label(f"AirDrop · {status}" + (f" · {name}" if ready else ""))
 
     def refresh(self):
         if not self.busy:
             old = self.running
             self.running = active()
-            if not self.running:
+            if self.running:
+                self.radios[self.running].set_active(True)
+            else:
                 self.approval.clear_background()
-                self.progress.hide()
+                self.display_progress(None)
             if old and not self.running:
-                self.combo.set_active_id("usb")
+                self.radios["usb"].set_active(True)
                 notify(
                     "Recepción detenida. No se cambiará de adaptador automáticamente."
                 )
             if self.running:
                 try:
                     state = snapshot()
-                    label = f"{state['receiver_name']} · {MODES[self.running].split(' · ')[0]} activo"
+                    self.show_receiver(state["receiver_name"], radio_channel())
+                    label = ""
                     contact = (state["discover_count"], state["ask_count"])
                     if contact != self.last_contact:
                         old_contact, self.last_contact = self.last_contact, contact
@@ -296,19 +432,21 @@ class App(Gtk.Application):
                             self.discovery_until = time.monotonic() + 240
                             self.approval.last_result = ""
                     if self.send_error and not self.approval.pending:
-                        label += "\n" + self.send_error
+                        label = self.send_error
                     elif (time.monotonic() < self.discovery_until and
                             not self.approval.pending and not self.progress.get_visible()):
-                        label += "\nAirDrop detectó el PC. Esperando la solicitud…"
+                        label = "AirDrop detectó el PC. Esperando la solicitud…"
                     elif self.approval.last_result and not self.approval.pending:
-                        label += "\n" + self.approval.last_result
+                        label = self.approval.last_result
                 except (OSError, ValueError, KeyError):
-                    label = "Iniciando la radio…"
+                    self.show_receiver()
+                    label = ""
             else:
-                label = "Recepción desactivada"
+                self.show_receiver()
+                label = ""
                 self.last_contact = None
                 self.discovery_until = 0
-            self.state.set_text(label)
+            self.message(label)
             self.selected()
         return True
 
@@ -317,7 +455,7 @@ class App(Gtk.Application):
             return
         self.busy = True
         self.send_error = ""
-        self.state.set_text(label)
+        self.message(label)
         self.selected()
 
         def finish(result, error):
@@ -343,7 +481,7 @@ class App(Gtk.Application):
         threading.Thread(target=run, daemon=True).start()
 
     def enable(self):
-        mode = self.combo.get_active_id()
+        mode = self.mode()
         if not adapter(mode):
             return
         if mode == "internal":
@@ -404,7 +542,7 @@ class App(Gtk.Application):
                 )
 
         def done(_):
-            self.combo.set_active_id("usb")
+            self.radios["usb"].set_active(True)
             notify("Recepción desactivada")
             if exit_app:
                 self.quit()
@@ -478,7 +616,7 @@ class App(Gtk.Application):
             def update(text):
                 if self.send_watch is token:
                     last[:] = [time.monotonic(), text]
-                    self.state.set_text(text)
+                    self.message(text)
                 return False
 
             def check_progress():
@@ -487,7 +625,7 @@ class App(Gtk.Application):
                 if last[0] is not None:
                     elapsed = int(time.monotonic() - last[0])
                     if elapsed >= 3:
-                        self.state.set_text(f"{last[1]}\nSin avance registrado durante {elapsed} s")
+                        self.message(f"{last[1]}\nSin avance registrado durante {elapsed} s")
                 return True
 
             GLib.timeout_add_seconds(1, check_progress)

@@ -75,14 +75,23 @@ class Meter:
             self.samples.popleft()
         start, initial = self.samples[0]
         speed = max(0, size - initial) / (now - start) if now - start >= 2 else None
-        label = f"{size / 1e9:.2f} GB"
+        def amount(value):
+            if value >= 1_000_000_000:
+                return f"{value / 1e9:.2f} GB"
+            if value >= 1_000_000:
+                return f"{value / 1e6:.1f} MB"
+            return f"{value / 1000:.1f} kB"
+
+        label = amount(size)
         fraction = None
         if self.total >= size and self.total:
             fraction = size / self.total
-            label = f"{fraction:.1%} · {size / 1e9:.2f} de {self.total / 1e9:.2f} GB"
+            label = f"{fraction:.1%} · {label} de {amount(self.total)}"
         if speed is not None:
-            label += f" · {speed / 1e6:.2f} MB/s"
+            label += f"\n{speed / 1e6:.2f} MB/s"
             if speed and fraction is not None:
                 seconds = round((self.total - size) / speed)
-                label += f" · ≈ {seconds // 60} min {seconds % 60:02d} s"
-        return fraction, label
+                if seconds > 0:
+                    eta = f"{seconds // 60} min {seconds % 60:02d} s" if seconds >= 60 else f"{seconds} s"
+                    label += f" · ≈ {eta}"
+        return fraction, label.replace(".", ",")

@@ -15,3 +15,5 @@ El 15 de diciembre de 2026 se añadió la medición del progreso y la negociaci�
 La extensión de archivos grandes del 15 de diciembre de 2026 sigue la estructura afio large ASCII documentada en [libarchive](https://github.com/libarchive/libarchive/blob/master/libarchive/archive_read_support_format_cpio.c). Véase también [Lares #121](https://github.com/NahuelGenchi/lares/pull/121).
 
 En diciembre de 2026 se añadieron perfiles adaptativos de envío, instrumentación de colas, pruebas de rendimiento y experimentos con RTL8821CU. Los archivos de patches/ contienen cambios para mac80211 y rtw88 del kernel Linux. Los fragmentos del kernel y los parches de terceros conservan los derechos y las condiciones de sus fuentes. El parche de tiempo de espera de informes TX conserva la atribución y el enlace a la propuesta original en linux-wireless.
+
+El panel GTK 3 y el menú de Hytsidrop se inspiran en las referencias visuales de [la ventana](https://github.com/alexfrih/airdropd/blob/main/docs/window.png) y [la bandeja](https://github.com/alexfrih/airdropd/blob/main/docs/tray.png) de airdropd. Las capturas del README se generaron con Hytsidrop en una sesión virtual.
