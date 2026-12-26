@@ -1,0 +1,67 @@
+--- a/drivers/net/wireless/realtek/rtw88/main.h
++++ b/drivers/net/wireless/realtek/rtw88/main.h
+@@ -637,3 +637,4 @@
+ 	bool bt_null;
+ 	bool awdl_ht40_selected;
++	bool awdl_sgi40_selected;
+ 	bool awdl_usb_release;
+@@ -2147,2 +2148,4 @@
+ 		atomic64_t ht40_selected, ht40_desc_ok, ht40_desc_mismatch;
++		atomic64_t sgi40_eligible, sgi40_skip_caps, sgi40_selected;
++		atomic64_t sgi40_desc_ok, sgi40_desc_mismatch;
+ 		atomic64_t desc_short_gi;
+@@ -2289,3 +2292,3 @@
+-int rtw_core_init_awdl_ba_usb_release(struct rtw_dev *rtwdev);
+-#define rtw_core_init rtw_core_init_awdl_ba_usb_release
++int rtw_core_init_awdl_ba_usb_release_sgi40(struct rtw_dev *rtwdev);
++#define rtw_core_init rtw_core_init_awdl_ba_usb_release_sgi40
+ void rtw_core_deinit(struct rtw_dev *rtwdev);
+--- a/drivers/net/wireless/realtek/rtw88/tx.c
++++ b/drivers/net/wireless/realtek/rtw88/tx.c
+@@ -22,3 +22,7 @@
+ module_param(awdl_ba_ht40_mcs7, bool, 0444);
+-MODULE_PARM_DESC(awdl_ba_ht40_mcs7, "Select HT40 MCS7 LGI on eligible RTL8821CU AWDL TX BA data");
++MODULE_PARM_DESC(awdl_ba_ht40_mcs7, "Select HT40 MCS7 on eligible RTL8821CU AWDL TX BA data");
++static bool awdl_ba_sgi40;
++module_param(awdl_ba_sgi40, bool, 0444);
++MODULE_PARM_DESC(awdl_ba_sgi40, "Request short GI only for mutually capable AWDL v3 BA HT40 MCS7");
++extern bool ieee80211_awdl_ba_sgi40(struct ieee80211_sta *peer);
+ extern bool ieee80211_awdl_ba_txq_operational(struct ieee80211_txq *txq,
+@@ -134,3 +138,8 @@
+ 	BA_PRINT(ht40_selected);
++	BA_PRINT(sgi40_eligible);
++	BA_PRINT(sgi40_skip_caps);
++	BA_PRINT(sgi40_selected);
++	BA_PRINT(sgi40_desc_ok);
++	BA_PRINT(sgi40_desc_mismatch);
+ 	BA_PRINT(ht40_desc_ok);
+ 	BA_PRINT(ht40_desc_mismatch);
+@@ -286,5 +295,8 @@
+ 			le32_get_bits(tx_desc->w5, RTW_TX_DESC_W5_DATA_BW) == RTW_CHANNEL_WIDTH_40 &&
+-			!le32_get_bits(tx_desc->w5, RTW_TX_DESC_W5_DATA_SHORT);
++			le32_get_bits(tx_desc->w5, RTW_TX_DESC_W5_DATA_SHORT) ==
++				pkt_info->awdl_sgi40_selected;
+ 
+ 		atomic64_inc(ok ? &p->ht40_desc_ok : &p->ht40_desc_mismatch);
++		if (pkt_info->awdl_sgi40_selected)
++			atomic64_inc(ok ? &p->sgi40_desc_ok : &p->sgi40_desc_mismatch);
+ 	}
+@@ -888,3 +900,17 @@
+ 	pkt_info->rate = DESC_RATEMCS7;
+-	pkt_info->short_gi = false;
++	if (ieee80211_awdl_ba_sgi40(txq->sta) &&
++	    txq->sta->deflink.bandwidth == IEEE80211_STA_RX_BW_40 &&
++	    txq->sta->deflink.rx_nss == 1 &&
++	    rtwdev->efuse.hw_cap.nss == 1 &&
++	    (rtwdev->efuse.hw_cap.bw & BIT(RTW_CHANNEL_WIDTH_40)) &&
++	    !READ_ONCE(txq->vif->bss_conf.csa_active)) {
++		atomic64_inc(&p->sgi40_eligible);
++		if (awdl_ba_sgi40) {
++			pkt_info->awdl_sgi40_selected = true;
++			atomic64_inc(&p->sgi40_selected);
++		}
++	} else {
++		atomic64_inc(&p->sgi40_skip_caps);
++	}
++	pkt_info->short_gi = pkt_info->awdl_sgi40_selected;
+ 	pkt_info->use_rate = true;

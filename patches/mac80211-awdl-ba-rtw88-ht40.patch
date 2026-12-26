@@ -1,0 +1,38 @@
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -3965,6 +3965,35 @@
+ 	       ieee80211_get_tid(hdr) == txq->tid;
+ }
+ 
++/* Private interface for the matching rtw88 experiment; caller holds RCU. */
++bool ieee80211_awdl_ba_txq_operational(struct ieee80211_txq *txq,
++				       struct sk_buff *skb);
++bool ieee80211_awdl_ba_txq_operational(struct ieee80211_txq *txq,
++				       struct sk_buff *skb)
++{
++	const struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	struct tid_ampdu_tx *tid_tx;
++	struct sta_info *sta;
++	unsigned long state;
++
++	if (!txq->sta || txq->tid != 3 || txq->vif->type != NL80211_IFTYPE_ADHOC ||
++	    !(info->flags & IEEE80211_TX_CTL_INJECTED))
++		return false;
++	sta = container_of(txq->sta, struct sta_info, sta);
++	if (!test_sta_flag(sta, WLAN_STA_IBSS_AWDL) || !READ_ONCE(sta->uploaded) ||
++	    !test_sta_flag(sta, WLAN_STA_AUTHORIZED))
++		return false;
++	tid_tx = rcu_dereference(sta->ampdu_mlme.tid_tx[3]);
++	if (!tid_tx || !READ_ONCE(tid_tx->ibss_ba_cookie))
++		return false;
++	state = READ_ONCE(tid_tx->state);
++	return (state & BIT(HT_AGG_STATE_OPERATIONAL)) &&
++	       !(state & (BIT(HT_AGG_STATE_WANT_STOP) | BIT(HT_AGG_STATE_STOPPING))) &&
++	       ieee80211_ibss_tx_ba_skb_allowed(txq, skb) &&
++	       tid_tx == rcu_dereference(sta->ampdu_mlme.tid_tx[3]);
++}
++EXPORT_SYMBOL_GPL(ieee80211_awdl_ba_txq_operational);
++
+ struct sk_buff *ieee80211_tx_dequeue(struct ieee80211_hw *hw,
+ 				     struct ieee80211_txq *txq)
+ {

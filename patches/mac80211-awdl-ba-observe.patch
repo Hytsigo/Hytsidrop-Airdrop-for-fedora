@@ -1,0 +1,119 @@
+diff --git a/net/mac80211/agg-tx.c b/net/mac80211/agg-tx.c
+--- a/net/mac80211/agg-tx.c
++++ b/net/mac80211/agg-tx.c
+@@ -103,3 +103,12 @@
+ static atomic_t ibss_ba_generation = ATOMIC_INIT(0);
+ 
++static void ibss_ba_trace(struct sta_info *sta, struct tid_ampdu_tx *tid_tx,
++			  const char *phase, int value)
++{
++	if (tid_tx->ibss_ba_cookie)
++		trace_awdl_tx_ba(sta->local, &sta->sta, tid_tx->tid,
++				 tid_tx->ibss_ba_cookie, tid_tx->dialog_token,
++				 phase, value);
++}
++
+ void ieee80211_ibss_tx_ba_bind(struct sta_info *sta, struct tid_ampdu_tx *tid_tx)
+@@ -132,4 +141,5 @@
+ 	do {
+ 		tid_tx->ibss_ba_cookie = atomic_inc_return(&ibss_ba_generation);
+ 	} while (!tid_tx->ibss_ba_cookie);
++	ibss_ba_trace(sta, tid_tx, "bound", 0);
+ }
+@@ -549,3 +559,4 @@
+ 	spin_unlock_bh(&sta->lock);
++	ibss_ba_trace(sta, tid_tx, "stop", reason);
+ 
+ 	ht_dbg(sta->sdata, "Tx BA session stop requested for %pM tid %u\n",
+@@ -627,5 +639,6 @@
+ 	ht_dbg(sta->sdata, "addBA response timer expired on %pM tid %d\n",
+ 	       sta->sta.addr, tid);
+ 
++	ibss_ba_trace(sta, tid_tx, "response_timeout", 0);
+ 	ieee80211_stop_tx_ba_session(&sta->sta, tid);
+ }
+@@ -675,7 +687,12 @@
++	/* RX can run before the injected management frame returns from TX. */
++	if (bssid)
++		WARN_ON(test_and_set_bit(HT_AGG_STATE_SENT_ADDBA, &tid_tx->state));
++	ibss_ba_trace(sta, tid_tx, "request", tid_tx->ssn);
+ 	/* send AddBA request */
+ 	ieee80211_send_addba_request(sta, tid, tid_tx->dialog_token,
+ 				     tid_tx->ssn, buf_size, tid_tx->timeout,
+ 				     tid_tx->ndp, bssid);
+ 
+-	WARN_ON(test_and_set_bit(HT_AGG_STATE_SENT_ADDBA, &tid_tx->state));
++	if (!bssid)
++		WARN_ON(test_and_set_bit(HT_AGG_STATE_SENT_ADDBA, &tid_tx->state));
+ }
+@@ -716,4 +733,5 @@
+ 	params.ssn = sta->tid_seq[tid] >> 4;
+ 	ret = drv_ampdu_action(local, sdata, &params);
++	ibss_ba_trace(sta, tid_tx, "driver_start", ret);
+ 	tid_tx->ssn = params.ssn;
+ 	if (ret == IEEE80211_AMPDU_TX_START_DELAY_ADDBA) {
+@@ -953,4 +971,5 @@
+ 		.timeout = 0,
+ 		.ssn = 0,
+ 	};
++	int ret;
+ 
+@@ -963,5 +982,5 @@
+ 	ht_dbg(sta->sdata, "Aggregation is on for %pM tid %d\n",
+ 	       sta->sta.addr, tid);
+ 
+-	drv_ampdu_action(local, sta->sdata, &params);
++	ret = drv_ampdu_action(local, sta->sdata, &params);
+ 
+@@ -981,5 +1000,6 @@
+ 	ieee80211_agg_splice_finish(sta->sdata, tid);
+ 
+ 	spin_unlock_bh(&sta->lock);
+ 
++	ibss_ba_trace(sta, tid_tx, "operational", ret);
+ 	ieee80211_agg_start_txq(sta, tid, true);
+@@ -1227,5 +1247,9 @@
+ 		return;
+ 	}
+ 
++	ibss_ba_trace(sta, tid_tx, "response_status",
++		      le16_to_cpu(mgmt->u.action.addba_resp.status));
++	ibss_ba_trace(sta, tid_tx, "response_window", buf_size);
++
+ 	/*
+ 	 * IEEE 802.11-2007 7.3.1.14:
+diff --git a/net/mac80211/trace.h b/net/mac80211/trace.h
+--- a/net/mac80211/trace.h
++++ b/net/mac80211/trace.h
+@@ -2690,1 +2690,31 @@
++TRACE_EVENT(awdl_tx_ba,
++	TP_PROTO(struct ieee80211_local *local, struct ieee80211_sta *sta,
++		 u16 tid, u32 cookie, u8 token, const char *phase, int value),
++	TP_ARGS(local, sta, tid, cookie, token, phase, value),
++
++	TP_STRUCT__entry(
++		LOCAL_ENTRY
++		STA_ENTRY
++		__field(u16, tid)
++		__field(u32, cookie)
++		__field(u8, token)
++		__string(phase, phase)
++		__field(int, value)
++	),
++
++	TP_fast_assign(
++		LOCAL_ASSIGN;
++		STA_ASSIGN;
++		__entry->tid = tid;
++		__entry->cookie = cookie;
++		__entry->token = token;
++		__assign_str(phase);
++		__entry->value = value;
++	),
++
++	TP_printk(LOCAL_PR_FMT STA_PR_FMT " tid:%u cookie:%u token:%u phase:%s value:%d",
++		  LOCAL_PR_ARG, STA_PR_ARG, __entry->tid, __entry->cookie,
++		  __entry->token, __get_str(phase), __entry->value)
++);
++
+ TRACE_EVENT(api_start_tx_ba_session,

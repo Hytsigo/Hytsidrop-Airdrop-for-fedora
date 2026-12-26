@@ -1,0 +1,481 @@
+diff --git a/net/mac80211/agg-tx.c b/net/mac80211/agg-tx.c
+index 0832213..5fbd88b 100644
+--- a/net/mac80211/agg-tx.c
++++ b/net/mac80211/agg-tx.c
+@@ -15,6 +15,8 @@
+ #include <linux/ieee80211.h>
+ #include <linux/slab.h>
+ #include <linux/export.h>
++#include <linux/hex.h>
++#include <linux/moduleparam.h>
+ #include <net/mac80211.h>
+ #include "ieee80211_i.h"
+ #include "driver-ops.h"
+@@ -58,9 +60,156 @@
+  * complete.
+  */
+ 
++static char ibss_tx_ba[128];
++module_param_string(ibss_tx_ba, ibss_tx_ba, sizeof(ibss_tx_ba), 0444);
++MODULE_PARM_DESC(ibss_tx_ba, "Experimental IBSS TX BA: phy/ifname/peer/TID/alternate-BSSID");
++
++static atomic_t ibss_ba_generation = ATOMIC_INIT(0);
++
++void ieee80211_ibss_tx_ba_bind(struct sta_info *sta, struct tid_ampdu_tx *tid_tx)
++{
++	struct ieee80211_sub_if_data *sdata = sta->sdata;
++	char prefix[sizeof(ibss_tx_ba)];
++	int n;
++
++	lockdep_assert_wiphy(sta->local->hw.wiphy);
++
++	if (!ibss_tx_ba[0] || sdata->vif.type != NL80211_IFTYPE_ADHOC ||
++	    !sdata->dev || !READ_ONCE(sta->uploaded) ||
++	    !READ_ONCE(sta->sta.wme) ||
++	    !test_sta_flag(sta, WLAN_STA_AUTHORIZED) ||
++	    !sdata->u.ibss.fixed_bssid ||
++	    sdata->u.ibss.state != IEEE80211_IBSS_MLME_JOINED)
++		return;
++
++	n = snprintf(prefix, sizeof(prefix), "%s/%s/%pM/%u/",
++		     wiphy_name(sta->local->hw.wiphy), sdata->dev->name,
++		     sta->sta.addr, tid_tx->tid);
++	if (n >= sizeof(prefix) || strncmp(prefix, ibss_tx_ba, n) ||
++	    strlen(ibss_tx_ba + n) != 3 * ETH_ALEN - 1 ||
++	    !mac_pton(ibss_tx_ba + n, tid_tx->ibss_ba_bssid) ||
++	    !is_valid_ether_addr(tid_tx->ibss_ba_bssid) ||
++	    ether_addr_equal(tid_tx->ibss_ba_bssid, sdata->u.ibss.bssid))
++		return;
++
++	do {
++		tid_tx->ibss_ba_cookie = atomic_inc_return(&ibss_ba_generation);
++	} while (!tid_tx->ibss_ba_cookie);
++}
++
++/* Return the TID only for actions affecting a local TX BA agreement. */
++static int ieee80211_ibss_tx_ba_tid(const struct ieee80211_mgmt *mgmt,
++				    size_t len)
++{
++	u16 params;
++
++	if (len < IEEE80211_MIN_ACTION_SIZE(action_code) ||
++	    !ieee80211_is_action(mgmt->frame_control) ||
++	    mgmt->u.action.category != WLAN_CATEGORY_BACK)
++		return -1;
++
++	switch (mgmt->u.action.action_code) {
++	case WLAN_ACTION_ADDBA_RESP:
++	case WLAN_ACTION_NDP_ADDBA_RESP:
++		if (len < IEEE80211_MIN_ACTION_SIZE(addba_resp))
++			return -1;
++		params = le16_to_cpu(mgmt->u.action.addba_resp.capab);
++		return u16_get_bits(params, IEEE80211_ADDBA_PARAM_TID_MASK);
++	case WLAN_ACTION_DELBA:
++	case WLAN_ACTION_NDP_DELBA:
++		if (len < IEEE80211_MIN_ACTION_SIZE(delba))
++			return -1;
++		params = le16_to_cpu(mgmt->u.action.delba.params);
++		if (params & IEEE80211_DELBA_PARAM_INITIATOR_MASK)
++			return -1;
++		return u16_get_bits(params, IEEE80211_DELBA_PARAM_TID_MASK);
++	default:
++		return -1;
++	}
++}
++
++/* Caller holds RCU, both on RX and when rechecking queued actions. */
++u32 ieee80211_ibss_tx_ba_rx_cookie(struct ieee80211_sub_if_data *sdata,
++				   struct sta_info *sta,
++				   const struct ieee80211_mgmt *mgmt, size_t len)
++{
++	struct tid_ampdu_tx *tid_tx;
++	int tid;
++
++	if (!ibss_tx_ba[0] || !sta || sta->sdata != sdata ||
++	    !READ_ONCE(sta->uploaded) ||
++	    !test_sta_flag(sta, WLAN_STA_AUTHORIZED))
++		return 0;
++
++	tid = ieee80211_ibss_tx_ba_tid(mgmt, len);
++	if (tid < 0 || ieee80211_has_tods(mgmt->frame_control) ||
++	    ieee80211_has_fromds(mgmt->frame_control) ||
++	    ieee80211_has_morefrags(mgmt->frame_control) ||
++	    (mgmt->seq_ctrl & cpu_to_le16(IEEE80211_SCTL_FRAG)) ||
++	    !ether_addr_equal(mgmt->da, sdata->vif.addr) ||
++	    !ether_addr_equal(mgmt->sa, sta->sta.addr))
++		return 0;
++
++	tid_tx = rcu_dereference(sta->ampdu_mlme.tid_tx[tid]);
++	if (!tid_tx || !tid_tx->ibss_ba_cookie ||
++	    !ether_addr_equal(mgmt->bssid, tid_tx->ibss_ba_bssid) ||
++	    !test_bit(HT_AGG_STATE_SENT_ADDBA, &tid_tx->state) ||
++	    test_bit(HT_AGG_STATE_WANT_STOP, &tid_tx->state) ||
++	    test_bit(HT_AGG_STATE_STOPPING, &tid_tx->state))
++		return 0;
++
++	switch (mgmt->u.action.action_code) {
++	case WLAN_ACTION_ADDBA_RESP:
++		if (mgmt->u.action.addba_resp.dialog_token != tid_tx->dialog_token ||
++		    test_bit(HT_AGG_STATE_RESPONSE_RECEIVED, &tid_tx->state))
++			return 0;
++		if (mgmt->u.action.addba_resp.status == cpu_to_le16(WLAN_STATUS_SUCCESS) &&
++		    !(mgmt->u.action.addba_resp.capab &
++		      cpu_to_le16(IEEE80211_ADDBA_PARAM_POLICY_MASK)))
++			return 0;
++		break;
++	case WLAN_ACTION_DELBA:
++		break;
++	default:
++		return 0;
++	}
++
++	return tid_tx->ibss_ba_cookie;
++}
++
++bool ieee80211_ibss_tx_ba_rx_queued(struct ieee80211_sub_if_data *sdata,
++				    struct sta_info *sta, struct sk_buff *skb)
++{
++	const struct ieee80211_mgmt *mgmt = (const void *)skb->data;
++	struct tid_ampdu_tx *tid_tx;
++	int tid;
++	bool allow = true;
++
++	if (!ibss_tx_ba[0])
++		return true;
++
++	rcu_read_lock();
++	if (skb->mark) {
++		/* Reject a frame queued against a removed/replaced session. */
++		allow = skb->mark == ieee80211_ibss_tx_ba_rx_cookie(sdata, sta,
++							mgmt, skb_headlen(skb));
++	} else {
++		/* A cell-BSSID or wildcard action cannot affect this TX TID. */
++		tid = ieee80211_ibss_tx_ba_tid(mgmt, skb_headlen(skb));
++		if (tid >= 0) {
++			tid_tx = rcu_dereference(sta->ampdu_mlme.tid_tx[tid]);
++			allow = !tid_tx || !tid_tx->ibss_ba_cookie;
++		}
++	}
++	rcu_read_unlock();
++
++	return allow;
++}
++
+ static void ieee80211_send_addba_request(struct sta_info *sta, u16 tid,
+ 					 u8 dialog_token, u16 start_seq_num,
+-					 u16 agg_size, u16 timeout, bool ndp)
++					 u16 agg_size, u16 timeout, bool ndp,
++					 const u8 *bssid)
+ {
+ 	struct ieee80211_sub_if_data *sdata = sta->sdata;
+ 	struct ieee80211_local *local = sdata->local;
+@@ -76,6 +225,8 @@ static void ieee80211_send_addba_request(struct sta_info *sta, u16 tid,
+ 
+ 	skb_reserve(skb, local->hw.extra_tx_headroom);
+ 	mgmt = ieee80211_mgmt_ba(skb, sta->sta.addr, sdata);
++	if (bssid)
++		ether_addr_copy(mgmt->bssid, bssid);
+ 
+ 	skb_put(skb, 2 + sizeof(mgmt->u.action.addba_req));
+ 
+@@ -447,6 +598,7 @@ static void ieee80211_send_addba_with_timeout(struct sta_info *sta,
+ {
+ 	struct ieee80211_sub_if_data *sdata = sta->sdata;
+ 	struct ieee80211_local *local = sta->local;
++	const u8 *bssid = tid_tx->ibss_ba_cookie ? tid_tx->ibss_ba_bssid : NULL;
+ 	u8 tid = tid_tx->tid;
+ 	u16 buf_size;
+ 
+@@ -486,7 +638,7 @@ static void ieee80211_send_addba_with_timeout(struct sta_info *sta,
+ 	/* send AddBA request */
+ 	ieee80211_send_addba_request(sta, tid, tid_tx->dialog_token,
+ 				     tid_tx->ssn, buf_size, tid_tx->timeout,
+-				     tid_tx->ndp);
++				     tid_tx->ndp, bssid);
+ 
+ 	WARN_ON(test_and_set_bit(HT_AGG_STATE_SENT_ADDBA, &tid_tx->state));
+ }
+@@ -915,7 +1067,9 @@ void ieee80211_stop_tx_ba_cb(struct sta_info *sta, int tid,
+ 			     struct tid_ampdu_tx *tid_tx)
+ {
+ 	struct ieee80211_sub_if_data *sdata = sta->sdata;
+-	bool ndp = ndp = tid_tx->ndp;
++	u8 bssid[ETH_ALEN] __aligned(2);
++	const u8 *delba_bssid = NULL;
++	bool ndp = tid_tx->ndp;
+ 	bool send_delba = false;
+ 	bool start_txq = false;
+ 
+@@ -931,8 +1085,13 @@ void ieee80211_stop_tx_ba_cb(struct sta_info *sta, int tid,
+ 		goto unlock_sta;
+ 	}
+ 
+-	if (tid_tx->stop_initiator == WLAN_BACK_INITIATOR && tid_tx->tx_stop)
++	if (tid_tx->stop_initiator == WLAN_BACK_INITIATOR && tid_tx->tx_stop) {
+ 		send_delba = true;
++		if (tid_tx->ibss_ba_cookie) {
++			ether_addr_copy(bssid, tid_tx->ibss_ba_bssid);
++			delba_bssid = bssid;
++		}
++	}
+ 
+ 	ieee80211_remove_tid_tx(sta, tid);
+ 	/* tid_tx is now invalid since ieee80211_remove_tid_tx() frees it */
+@@ -945,10 +1104,10 @@ void ieee80211_stop_tx_ba_cb(struct sta_info *sta, int tid,
+ 		ieee80211_agg_start_txq(sta, tid, false);
+ 
+ 	if (send_delba)
+-		ieee80211_send_delba(sdata, sta->sta.addr, tid,
+-				     WLAN_BACK_INITIATOR,
+-				     WLAN_REASON_QSTA_NOT_USE,
+-				     ndp);
++		ieee80211_send_delba_bssid(sdata, sta->sta.addr, tid,
++					   WLAN_BACK_INITIATOR,
++					   WLAN_REASON_QSTA_NOT_USE, ndp,
++					   delba_bssid);
+ }
+ 
+ void ieee80211_stop_tx_ba_cb_irqsafe(struct ieee80211_vif *vif,
+diff --git a/net/mac80211/ht.c b/net/mac80211/ht.c
+index e1e1b7f..330629a 100644
+--- a/net/mac80211/ht.c
++++ b/net/mac80211/ht.c
+@@ -398,10 +398,12 @@ void ieee80211_ba_session_work(struct wiphy *wiphy, struct wiphy_work *work)
+ 
+ 			sta->ampdu_mlme.tid_start_tx[tid] = NULL;
+ 			/* could there be a race? */
+-			if (sta->ampdu_mlme.tid_tx[tid])
++			if (sta->ampdu_mlme.tid_tx[tid]) {
+ 				kfree(tid_tx);
+-			else
++			} else {
++				ieee80211_ibss_tx_ba_bind(sta, tid_tx);
+ 				ieee80211_assign_tid_tx(sta, tid, tid_tx);
++			}
+ 			spin_unlock_bh(&sta->lock);
+ 
+ 			ieee80211_tx_ba_session_handle_start(sta, tid);
+@@ -424,10 +426,9 @@ void ieee80211_ba_session_work(struct wiphy *wiphy, struct wiphy_work *work)
+ 	}
+ }
+ 
+-void ieee80211_send_delba(struct ieee80211_sub_if_data *sdata,
+-			  const u8 *da, u16 tid,
+-			  u16 initiator, u16 reason_code,
+-			  bool use_ndp)
++void ieee80211_send_delba_bssid(struct ieee80211_sub_if_data *sdata,
++				const u8 *da, u16 tid, u16 initiator,
++				u16 reason_code, bool use_ndp, const u8 *bssid)
+ {
+ 	struct ieee80211_local *local = sdata->local;
+ 	struct sk_buff *skb;
+@@ -441,6 +442,8 @@ void ieee80211_send_delba(struct ieee80211_sub_if_data *sdata,
+ 
+ 	skb_reserve(skb, local->hw.extra_tx_headroom);
+ 	mgmt = ieee80211_mgmt_ba(skb, da, sdata);
++	if (bssid)
++		ether_addr_copy(mgmt->bssid, bssid);
+ 
+ 	skb_put(skb, 2 + sizeof(mgmt->u.action.delba));
+ 
+@@ -456,6 +459,14 @@ void ieee80211_send_delba(struct ieee80211_sub_if_data *sdata,
+ 	ieee80211_tx_skb(sdata, skb);
+ }
+ 
++void ieee80211_send_delba(struct ieee80211_sub_if_data *sdata,
++			  const u8 *da, u16 tid, u16 initiator,
++			  u16 reason_code, bool use_ndp)
++{
++	ieee80211_send_delba_bssid(sdata, da, tid, initiator, reason_code,
++				   use_ndp, NULL);
++}
++
+ void ieee80211_process_delba(struct ieee80211_sub_if_data *sdata,
+ 			     struct sta_info *sta,
+ 			     struct ieee80211_mgmt *mgmt, size_t len)
+diff --git a/net/mac80211/ieee80211_i.h b/net/mac80211/ieee80211_i.h
+index 9374c29..5590dd4 100644
+--- a/net/mac80211/ieee80211_i.h
++++ b/net/mac80211/ieee80211_i.h
+@@ -231,6 +231,8 @@ struct ieee80211_rx_data {
+ 
+ 	unsigned int flags;
+ 
++	u32 ibss_ba_cookie;
++
+ 	/*
+ 	 * Index into sequence numbers array, 0..16
+ 	 * since the last (16) is used for non-QoS,
+@@ -2270,6 +2272,15 @@ void ieee80211_send_delba(struct ieee80211_sub_if_data *sdata,
+ 			  const u8 *da, u16 tid,
+ 			  u16 initiator, u16 reason_code,
+ 			  bool use_ndp);
++void ieee80211_send_delba_bssid(struct ieee80211_sub_if_data *sdata,
++				const u8 *da, u16 tid, u16 initiator,
++				u16 reason_code, bool use_ndp, const u8 *bssid);
++void ieee80211_ibss_tx_ba_bind(struct sta_info *sta, struct tid_ampdu_tx *tid_tx);
++u32 ieee80211_ibss_tx_ba_rx_cookie(struct ieee80211_sub_if_data *sdata,
++				   struct sta_info *sta,
++				   const struct ieee80211_mgmt *mgmt, size_t len);
++bool ieee80211_ibss_tx_ba_rx_queued(struct ieee80211_sub_if_data *sdata,
++				    struct sta_info *sta, struct sk_buff *skb);
+ int ieee80211_send_smps_action(struct ieee80211_sub_if_data *sdata,
+ 			       enum ieee80211_smps_mode smps, const u8 *da,
+ 			       const u8 *bssid, int link_id);
+diff --git a/net/mac80211/iface.c b/net/mac80211/iface.c
+index 5f0c482..31e5711 100644
+--- a/net/mac80211/iface.c
++++ b/net/mac80211/iface.c
+@@ -1678,6 +1678,10 @@ static void ieee80211_iface_process_skb(struct ieee80211_local *local,
+ 
+ 		sta = sta_info_get_bss(sdata, mgmt->sa);
+ 		if (sta) {
++			if (sdata->vif.type == NL80211_IFTYPE_ADHOC &&
++			    !ieee80211_ibss_tx_ba_rx_queued(sdata, sta, skb))
++				return;
++
+ 			switch (mgmt->u.action.action_code) {
+ 			case WLAN_ACTION_ADDBA_REQ:
+ 			case WLAN_ACTION_NDP_ADDBA_REQ:
+diff --git a/net/mac80211/rx.c b/net/mac80211/rx.c
+index 7ead509..91428b7 100644
+--- a/net/mac80211/rx.c
++++ b/net/mac80211/rx.c
+@@ -3806,6 +3806,9 @@ ieee80211_rx_h_action(struct ieee80211_rx_data *rx)
+ 			goto invalid;
+ 		}
+ 
++		/* Private metadata from here until the IBSS BA worker. */
++		if (sdata->vif.type == NL80211_IFTYPE_ADHOC)
++			rx->skb->mark = rx->ibss_ba_cookie;
+ 		goto queue;
+ 	case WLAN_CATEGORY_SPECTRUM_MGMT:
+ 		/* verify action_code is present */
+@@ -4542,6 +4545,7 @@ static bool ieee80211_accept_frame(struct ieee80211_rx_data *rx)
+ 			return true;
+ 		return ieee80211_is_our_addr(sdata, hdr->addr1, &rx->link_id);
+ 	case NL80211_IFTYPE_ADHOC:
++		rx->ibss_ba_cookie = 0;
+ 		if (!bssid)
+ 			return false;
+ 		if (ether_addr_equal(sdata->vif.addr, hdr->addr2) ||
+@@ -4550,8 +4554,15 @@ static bool ieee80211_accept_frame(struct ieee80211_rx_data *rx)
+ 			return false;
+ 		if (ieee80211_is_beacon(hdr->frame_control))
+ 			return true;
+-		if (!ieee80211_bssid_match(bssid, sdata->u.ibss.bssid))
+-			return false;
++		if (!ieee80211_bssid_match(bssid, sdata->u.ibss.bssid)) {
++			const struct ieee80211_mgmt *mgmt = (const void *)hdr;
++			u32 cookie;
++
++			cookie = ieee80211_ibss_tx_ba_rx_cookie(sdata, rx->sta,
++								mgmt, skb_headlen(skb));
++			rx->ibss_ba_cookie = cookie;
++			return !!cookie;
++		}
+ 		if (!multicast &&
+ 		    !ether_addr_equal(sdata->vif.addr, hdr->addr1))
+ 			return false;
+diff --git a/net/mac80211/sta_info.h b/net/mac80211/sta_info.h
+index ee0d328..55d239c 100644
+--- a/net/mac80211/sta_info.h
++++ b/net/mac80211/sta_info.h
+@@ -173,6 +173,8 @@ struct sta_info;
+  * @amsdu: support A-MSDU within A-MDPU
+  * @ssn: starting sequence number of the session
+  * @ndp: this session is using NDP Block ACKs
++ * @ibss_ba_cookie: nonzero generation for an alternate-BSSID TX session
++ * @ibss_ba_bssid: alternate BSSID, immutable once the session is published
+  *
+  * This structure's lifetime is managed by RCU, assignments to
+  * the array holding it must hold the aggregation mutex.
+@@ -203,6 +205,8 @@ struct tid_ampdu_tx {
+ 	bool amsdu;
+ 	bool ndp;
+ 	u8 tid;
++	u32 ibss_ba_cookie;
++	u8 ibss_ba_bssid[ETH_ALEN] __aligned(2);
+ };
+ 
+ /**
+diff --git a/net/mac80211/tx.c b/net/mac80211/tx.c
+index 5714634..c28f052 100644
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -3921,6 +3921,50 @@ static bool ieee80211_xmit_fast(struct ieee80211_sub_if_data *sdata,
+ 	return true;
+ }
+ 
++/*
++ * Some drivers set AMPDU for the whole TXQ after TX_OPERATIONAL. Merely
++ * clearing the per-skb flag would not keep other BSSIDs out of this session.
++ */
++static bool ieee80211_ibss_tx_ba_skb_allowed(struct ieee80211_txq *txq,
++					     struct sk_buff *skb)
++{
++	struct sta_info *sta;
++	struct tid_ampdu_tx *tid_tx;
++	struct ieee80211_tx_info *info;
++	struct ieee80211_hdr *hdr;
++	__le16 fc;
++
++	if (!txq->sta || txq->vif->type != NL80211_IFTYPE_ADHOC ||
++	    txq->tid >= IEEE80211_NUM_TIDS)
++		return true;
++
++	sta = container_of(txq->sta, struct sta_info, sta);
++	tid_tx = rcu_dereference(sta->ampdu_mlme.tid_tx[txq->tid]);
++	if (!tid_tx || !tid_tx->ibss_ba_cookie)
++		return true;
++
++	info = IEEE80211_SKB_CB(skb);
++	if (info->control.vif != txq->vif ||
++	    (info->flags & (IEEE80211_TX_CTL_HW_80211_ENCAP |
++			    IEEE80211_TX_CTL_NO_ACK)) ||
++	    (info->control.flags & IEEE80211_TX_CTRL_NO_SEQNO) ||
++	    skb_headlen(skb) < sizeof(struct ieee80211_qos_hdr))
++		return false;
++
++	hdr = (void *)skb->data;
++	fc = hdr->frame_control;
++	return ieee80211_is_data_qos(fc) && ieee80211_is_data_present(fc) &&
++	       !ieee80211_has_tods(fc) && !ieee80211_has_fromds(fc) &&
++	       !ieee80211_has_morefrags(fc) &&
++	       !(hdr->seq_ctrl & cpu_to_le16(IEEE80211_SCTL_FRAG)) &&
++	       ether_addr_equal(hdr->addr1, sta->sta.addr) &&
++	       ether_addr_equal(hdr->addr2, txq->vif->addr) &&
++	       ether_addr_equal(hdr->addr3, tid_tx->ibss_ba_bssid) &&
++	       (*ieee80211_get_qos_ctl(hdr) & IEEE80211_QOS_CTL_ACK_POLICY_MASK) !=
++		       IEEE80211_QOS_CTL_ACK_POLICY_NOACK &&
++	       ieee80211_get_tid(hdr) == txq->tid;
++}
++
+ struct sk_buff *ieee80211_tx_dequeue(struct ieee80211_hw *hw,
+ 				     struct ieee80211_txq *txq)
+ {
+@@ -3976,6 +4020,9 @@ begin:
+ 
+ 	spin_unlock_bh(&fq->lock);
+ 
++	if (unlikely(!ieee80211_ibss_tx_ba_skb_allowed(txq, skb)))
++		goto drop;
++
+ 	hdr = (struct ieee80211_hdr *)skb->data;
+ 	info = IEEE80211_SKB_CB(skb);
+ 
+@@ -4124,7 +4171,14 @@ encap_out:
+ out:
+ 	spin_unlock_bh(&fq->lock);
+ 
++	if (unlikely(skb && !ieee80211_ibss_tx_ba_skb_allowed(txq, skb)))
++		goto drop;
++
+ 	return skb;
++
++drop:
++	ieee80211_free_txskb(hw, skb);
++	goto begin;
+ }
+ EXPORT_SYMBOL(ieee80211_tx_dequeue);
+ 

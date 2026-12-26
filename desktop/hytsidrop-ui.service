@@ -1,0 +1,10 @@
+[Unit]
+Description=Hytsidrop · Panel y bandeja
+PartOf=graphical-session.target
+
+[Service]
+Type=dbus
+Environment=HYTSIDROP_BACKGROUND=1
+BusName=io.github.hytsidrop.Desktop
+ExecStart=/usr/bin/python3 %h/.local/lib/hytsidrop/hytsidrop.py
+TimeoutStartSec=15

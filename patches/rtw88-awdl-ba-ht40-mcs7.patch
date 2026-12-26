@@ -1,0 +1,151 @@
+--- a/drivers/net/wireless/realtek/rtw88/main.h
++++ b/drivers/net/wireless/realtek/rtw88/main.h
+@@ -635,6 +635,7 @@
+ 	u8 hw_ssn_sel;
+ 	bool nav_use_hdr;
+ 	bool bt_null;
++	bool awdl_ht40_selected;
+ };
+ 
+ struct rtw_rx_pkt_stat {
+@@ -2141,6 +2142,10 @@
+ 	/* AWDL trial only; changes the offset of bus-private data. */
+ 	struct {
+ 		bool enabled;
++		atomic64_t ht40_considered, ht40_skip_ba, ht40_skip_channel;
++		atomic64_t ht40_skip_caps, ht40_skip_rate;
++		atomic64_t ht40_selected, ht40_desc_ok, ht40_desc_mismatch;
++		atomic64_t desc_short_gi;
+ 		atomic64_t prepared, with_sta, from_txq, ampdu_flag;
+ 		atomic64_t desc, agg_en, spe_rpt, use_rate, no_fallback, qsel_tid3;
+ 		atomic64_t rate[128], bw[4];
+@@ -2277,7 +2282,7 @@
+ int rtw_chip_info_setup(struct rtw_dev *rtwdev);
+ /* Refuse mixed stock/experimental HCI modules: priv[] moved above. */
+-int rtw_core_init_awdl_ba_sn(struct rtw_dev *rtwdev);
+-#define rtw_core_init rtw_core_init_awdl_ba_sn
++int rtw_core_init_awdl_ba_ht40_sn(struct rtw_dev *rtwdev);
++#define rtw_core_init rtw_core_init_awdl_ba_ht40_sn
+ void rtw_core_deinit(struct rtw_dev *rtwdev);
+ int rtw_register_hw(struct rtw_dev *rtwdev, struct ieee80211_hw *hw);
+ void rtw_unregister_hw(struct rtw_dev *rtwdev, struct ieee80211_hw *hw);
+--- a/drivers/net/wireless/realtek/rtw88/tx.c
++++ b/drivers/net/wireless/realtek/rtw88/tx.c
+@@ -17,6 +17,12 @@
+ module_param(awdl_ba_probe, bool, 0444);
+ MODULE_PARM_DESC(awdl_ba_probe, "Observe experimental RTL8821CU AWDL QoS TID 3 TX");
+ 
++static bool awdl_ba_ht40_mcs7;
++module_param(awdl_ba_ht40_mcs7, bool, 0444);
++MODULE_PARM_DESC(awdl_ba_ht40_mcs7, "Select HT40 MCS7 LGI on eligible RTL8821CU AWDL TX BA data");
++extern bool ieee80211_awdl_ba_txq_operational(struct ieee80211_txq *txq,
++					     struct sk_buff *skb);
++
+ static bool awdl_ba_report_diag;
+ module_param(awdl_ba_report_diag, bool, 0444);
+ MODULE_PARM_DESC(awdl_ba_report_diag, "Observe pending TX report SN overlap and age (requires awdl_ba_probe)");
+@@ -115,6 +121,15 @@
+ 	BA_PRINT(use_rate);
+ 	BA_PRINT(no_fallback);
+ 	BA_PRINT(qsel_tid3);
++	BA_PRINT(desc_short_gi);
++	BA_PRINT(ht40_considered);
++	BA_PRINT(ht40_skip_ba);
++	BA_PRINT(ht40_skip_channel);
++	BA_PRINT(ht40_skip_caps);
++	BA_PRINT(ht40_skip_rate);
++	BA_PRINT(ht40_selected);
++	BA_PRINT(ht40_desc_ok);
++	BA_PRINT(ht40_desc_mismatch);
+ 	BA_PRINT(usb_submit_err);
+ 	BA_PRINT(usb_complete_ok);
+ 	BA_PRINT(usb_complete_err);
+@@ -246,6 +261,21 @@
+ 		atomic64_inc(&p->rate[le32_get_bits(tx_desc->w4, RTW_TX_DESC_W4_DATARATE)]);
+ 		atomic64_inc(&p->bw[le32_get_bits(tx_desc->w5, RTW_TX_DESC_W5_DATA_BW)]);
++		atomic64_add(le32_get_bits(tx_desc->w5, RTW_TX_DESC_W5_DATA_SHORT),
++			     &p->desc_short_gi);
+ 	}
++	if (pkt_info->awdl_ht40_selected) {
++		typeof(rtwdev->awdl_ba) *p = &rtwdev->awdl_ba;
++		bool ok = rtw_awdl_ba_match(rtwdev, skb, rtwdev->chip->tx_pkt_desc_sz) &&
++			le32_get_bits(tx_desc->w1, RTW_TX_DESC_W1_QSEL) == 3 &&
++			le32_get_bits(tx_desc->w2, RTW_TX_DESC_W2_AGG_EN) &&
++			le32_get_bits(tx_desc->w3, RTW_TX_DESC_W3_USE_RATE) &&
++			!le32_get_bits(tx_desc->w3, RTW_TX_DESC_W3_DISDATAFB) &&
++			le32_get_bits(tx_desc->w4, RTW_TX_DESC_W4_DATARATE) == DESC_RATEMCS7 &&
++			le32_get_bits(tx_desc->w5, RTW_TX_DESC_W5_DATA_BW) == RTW_CHANNEL_WIDTH_40 &&
++			!le32_get_bits(tx_desc->w5, RTW_TX_DESC_W5_DATA_SHORT);
++
++		atomic64_inc(ok ? &p->ht40_desc_ok : &p->ht40_desc_mismatch);
++	}
+ }
+ EXPORT_SYMBOL(rtw_tx_fill_tx_desc);
+ 
+@@ -810,6 +840,49 @@
+ 	ieee80211_queue_work(rtwdev->hw, &rtwdev->ba_work);
+ }
+ 
++static void rtw_awdl_ba_select_ht40(struct rtw_dev *rtwdev,
++				   struct ieee80211_txq *txq, struct sk_buff *skb,
++				   struct rtw_tx_pkt_info *pkt_info)
++{
++	typeof(rtwdev->awdl_ba) *p = &rtwdev->awdl_ba;
++	const struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	const struct ieee80211_sta_ht_cap *ht;
++	const struct rtw_hal *hal = &rtwdev->hal;
++
++	if (!awdl_ba_ht40_mcs7)
++		return;
++	atomic64_inc(&p->ht40_considered);
++	if (!pkt_info->ampdu_en || !ieee80211_awdl_ba_txq_operational(txq, skb)) {
++		atomic64_inc(&p->ht40_skip_ba);
++		return;
++	}
++	if (READ_ONCE(hal->primary_channel) != 149 ||
++	    READ_ONCE(hal->current_channel) != 151 ||
++	    READ_ONCE(hal->current_band_width) != RTW_CHANNEL_WIDTH_40 ||
++	    info->flags & IEEE80211_TX_CTL_TX_OFFCHAN) {
++		atomic64_inc(&p->ht40_skip_channel);
++		return;
++	}
++	ht = &txq->sta->deflink.ht_cap;
++	if (!ht->ht_supported || !(ht->cap & IEEE80211_HT_CAP_SUP_WIDTH_20_40) ||
++	    !(ht->mcs.rx_mask[0] & BIT(7)) || pkt_info->bw != RTW_CHANNEL_WIDTH_40) {
++		atomic64_inc(&p->ht40_skip_caps);
++		return;
++	}
++	if (pkt_info->use_rate || pkt_info->dis_rate_fallback || pkt_info->qsel != 3 ||
++	    info->control.flags & IEEE80211_TX_CTRL_RATE_INJECT) {
++		atomic64_inc(&p->ht40_skip_rate);
++		return;
++	}
++
++	/* Keep stock RATE_ID, DATA_BW, retry/fallback and aggregation policy. */
++	pkt_info->rate = DESC_RATEMCS7;
++	pkt_info->short_gi = false;
++	pkt_info->use_rate = true;
++	pkt_info->awdl_ht40_selected = true;
++	atomic64_inc(&p->ht40_selected);
++}
++
+ static int rtw_txq_push_skb(struct rtw_dev *rtwdev,
+ 			    struct rtw_txq *rtwtxq,
+ 			    struct sk_buff *skb)
+@@ -818,11 +891,12 @@
+ 	struct rtw_tx_pkt_info pkt_info = {0};
+ 	int ret;
+ 
+ 	rtw_txq_check_agg(rtwdev, rtwtxq, skb);
++	rtw_tx_pkt_info_update(rtwdev, &pkt_info, txq->sta, skb);
+-	if (rtw_awdl_ba_match(rtwdev, skb, 0))
+-		atomic64_inc(&rtwdev->awdl_ba.from_txq);
+-
+-	rtw_tx_pkt_info_update(rtwdev, &pkt_info, txq->sta, skb);
++	if (rtw_awdl_ba_match(rtwdev, skb, 0)) {
++		atomic64_inc(&rtwdev->awdl_ba.from_txq);
++		rtw_awdl_ba_select_ht40(rtwdev, txq, skb, &pkt_info);
++	}
+ 	ret = rtw_hci_tx_write(rtwdev, &pkt_info, skb);
+ 	if (ret) {
+ 		rtw_err(rtwdev, "failed to write TX skb to HCI\n");

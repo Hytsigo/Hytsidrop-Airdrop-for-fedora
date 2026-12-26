@@ -1,0 +1,20 @@
+# Plantilla para un ensayo autorizado posterior. No instalar como servicio.
+# Completar ambas líneas con la VIF USB separada y el país físico aplicable.
+# interface=
+# country_code=
+driver=nl80211
+ssid=hytsidrop-vht80-lab
+ignore_broadcast_ssid=1
+# Lista de admisión vacía: no se espera que se asocie ningún dispositivo.
+macaddr_acl=1
+max_num_sta=0
+
+hw_mode=a
+channel=149
+ieee80211d=1
+wmm_enabled=1
+ieee80211n=1
+ht_capab=[HT40+]
+ieee80211ac=1
+vht_oper_chwidth=1
+vht_oper_centr_freq_seg0_idx=155

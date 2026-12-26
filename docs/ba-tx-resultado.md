@@ -1,0 +1,73 @@
+# TX Block Ack: PC → iPhone 14 estándar
+
+## Resultado del 25 de diciembre de 2026
+
+En `hytsidrop-ensayo-ba` (17:10:15–17:13, hora de Colombia), el alta v3 y la vinculación QoS TID 3 se confirmaron en el journal. La muestra de 32 MiB terminó con HTTP 200 en 108,210 s: **0,310 MB/s** (0,296 MiB/s). A las 17:13:34 el servicio registró la restauración. Los `AWDL ADDBA response sent` de filin corresponden a ADDBA iniciado por el iPhone, en el sentido contrario a la carga. No se registró `TX_OPERATIONAL` ni hubo captura independiente del tráfico saliente; **el ensayo no demuestra ni descarta TX BA/A-MPDU**. Los avisos de firmware se investigan por separado: su recuento por sí solo no identifica la radio ni el punto de fallo.
+
+### Segundo ensayo: carga incompleta
+
+25 de diciembre, 18:42:40–18:43:40 (Colombia, UTC−05:00), invocación `f7e4c52071dc4f99be4fdc966260d299`. El journal confirma `ALTA OK` a las 18:42:18. Según la salida del emisor, `/Ask` devolvió HTTP 200; `/Upload` avanzó a 9 110 024 bytes en 15,44 s, 13 828 904 en 30,86 s y 18 482 244 en 46,46 s. A los 52,68 s la escritura falló con `BrokenPipeError` tras 19 989 664 de 33 556 710 bytes, sin respuesta final de `/Upload`. La última muestra TCP (`tcp_acked=19826512 pending=False window=420480`) confirma progreso a nivel TCP y muestra una ventana no nula en ese instante; no identifica quién cerró la conexión ni por qué.
+
+En la ventana revisada no aparecen caídas del servicio del ensayo, resets USB/TCP ni expiraciones de estación; el journal tampoco aporta datos de retransmisión de ese flujo. El kernel sí registró 57 avisos `failed to get tx report from firmware` del USB `rtw88_8821cu 1-1.3:1.0` entre 18:42:42,502 y 18:43:36,431. Son [expiraciones de informes TX](rtw88-tx-reports.md#significado-del-aviso), no un recuento de pérdidas. El fallo de descarga de firmware y el reset USB de las 18:41:42 fueron anteriores al alta. **No hay evidencia suficiente para atribuir el corte ni para afirmar una cancelación.**
+
+### Ensayo HT40: BA operativo en el kernel, sin carga AirDrop
+
+25 de diciembre, 23:03–23:06 (Colombia), invocación `e84b5f3c91dd44c3a371cae12f51a8fc`. El alta confirmó el perfil HT40/MCS7. La traza TX de TID 3 registró respuesta ADDBA exitosa, ventana de 64 y `operational` con retorno 0. Filin entregó 2 tramas (2164 bytes) al socket; rtw88 registró `ht40_considered=2`, `ht40_skip_ba=1`, `ht40_selected=1`, `ht40_desc_ok=1`, `ht40_desc_mismatch=0`, 2 completados USB y 2 informes TX OK. Esto verifica el camino local hasta el descriptor y el estado BA del kernel, pero no demuestra agregación de varias tramas por aire ni permite medir rendimiento de carga.
+
+El primer `/Ask` agotó la espera sin estado HTTP y `/Upload` no empezó; no se sabe si apareció el aviso en el iPhone. A los **143,5 s** del alta (de 180 s), el buzón aceptó la solicitud de reintento para revalidarla, pero registró `ECONNREFUSED` antes de conceder el permiso. Por la excepción sin envoltorio, el origen más probable es la conexión TCP al endpoint AWDL fijado (el cliente HTTP local de `/peers` normalmente envuelve la negativa en `URLError`). El journal anterior no etiquetaba el paso ni permite atribuir la negativa al estado de AirDrop o al `stop` BA observado ~10 s antes. No hubo segundo `/Ask`. El helper ahora distingue la revalidación fallida de una solicitud no autorizada y etiqueta TCP/TLS y `/peers` en el journal. La restauración terminó normalmente.
+
+## Qué cambia
+
+- [Parche de mac80211](../patches/mac80211-awdl-ba-observe.patch), incremental sobre el árbol `minimum`: el RX del BSSID alternativo ya puede reconocer el diálogo antes de que vuelva la llamada que transmite la solicitud. Antes, `HT_AGG_STATE_SENT_ADDBA` se publicaba después del envío y el filtro RX descartaba una respuesta que llegara en ese intervalo. No hay evidencia de que ocurriera en la prueba del 25. Se mantiene el alcance por par/TID/BSSID, la validación del token y el timeout normal.
+- La secuencia esperada es filin → `awdlibss0` con la misma MAC → TXQ de la estación TID 3 → `ieee80211_start_tx_ba_session` → `TX_START` → ADDBA → `TX_OPERATIONAL`. El [script](../tools/ensayo_ba.sh) abre una instancia privada de tracefs con reloj monotónico **antes del alta**; al restaurar vuelca al journal solo el par elegido, desactiva los eventos y elimina la instancia antes de descargar el módulo. No escribe `agg_status` ni ordena iniciar BA manualmente. Las líneas `awdl_tx_ba` llevan una generación (`cookie`), token y fase: `bound`, `driver_start` (retorno), `request` (SSN de la solicitud), `response_status`, `response_window`, `operational` (retorno), `response_timeout`, `stop` (razón interna del kernel).
+- Filin conserva `ba_qos_total` en `/rx-metrics`, acumulado desde que inicia su bucle de radio. El rollback extrae el último intervalo cerrado antes de detener el USB: tramas preparadas, datagramas completos aceptados por `AF_PACKET`, errores de envío (incluye reintentos) y descartes del planificador AWDL. Si filin reinicia su bucle, estos totales vuelven a cero. Un datagrama aceptado por el socket no confirma entrega a la TXQ ni emisión por radio.
+
+## Siguiente ensayo
+
+Artefactos esperados: `target/diagnostico/ba-experiment/observe/net/mac80211/mac80211.ko` (parche aplicado sobre `minimum`, sin alterar el original) y `target/release/filin`. Para reconstruir, copiar el árbol `minimum` a `observe`, aplicar `mac80211-awdl-ba-observe.patch` desde el directorio `observe` sin que `git apply` herede el repositorio superior (`GIT_CEILING_DIRECTORIES` igual al padre absoluto de `observe`), y ejecutar `make -C <kernel-devel-Fedora> M=<observe-absoluto>/net/mac80211 -j6 modules`. Para filin: `cargo build --offline --release -p filin-rs`.
+
+Desde una terminal **local**, durante una ventana de mantenimiento (se pierde temporalmente `wlo1`). Antes del reinicio, abre AirDrop en el iPhone 14 estándar y ancla el certificado que devuelve `send.find()` en la sesión del usuario. Confirma que el nombre mostrado corresponde a ese teléfono; si la búsqueda es ambigua, repítela con los otros equipos fuera de descubrimiento. Conserva la variable `pin` en la misma terminal. Solo el arranque de la unidad y el eventual `reset-failed` requieren privilegios:
+
+```sh
+bash tools/ensayo_ba.sh check
+pin=$(python3 -IB tools/par_ensayo_ba.py anclar 'Nombre exacto del iPhone')
+unit=hytsidrop-ensayo-ba.service
+state=/run/hytsidrop-ensayo-ba
+# Solo si la unidad anterior quedó en failed, tras confirmar su rollback:
+# sudo systemctl reset-failed "$unit"
+test -n "$pin" && test ! -e "$state" && \
+sudo systemd-run --unit="$unit" --collect --service-type=exec --expand-environment=no \
+  -p RuntimeMaxSec=9min -p TimeoutStopSec=infinity \
+  -p "ExecStopPost=/usr/bin/bash -c 'if test -f $state/rollback.sh; then exec /usr/bin/bash $state/rollback.sh restore-auto; fi'" \
+  /usr/bin/bash "$PWD/tools/ensayo_ba.sh" run "$(id -u)" "$pin"
+```
+
+1. En otra terminal, seguir `journalctl -fu hytsidrop-ensayo-ba.service`. Al ver **Ventana de selección abierta**, abrir AirDrop en el iPhone y ejecutar `python3 -IB tools/par_ensayo_ba.py verificar "$pin"` **sin sudo**. El pin es SHA-256 del DER completo; el operador confirma nombre y modelo al anclar. Si hay más de un endpoint para el pin, se rechaza aunque compartan certificado. Se puede repetir `verificar` durante los 120 s de selección. Justo antes de escribir, el alta repite TLS sobre la IPv6 y el puerto seleccionados, comprueba que no hayan cambiado vecino ni interfaces y exige MIF de esa MAC a 5745 MHz de menos de 2 s y evidencia reciente de la captura. La frecuencia es del MIF, no el canal global de filin. Estas comprobaciones reducen la carrera; no autentican las tramas por aire ni hacen atómica la escritura con las lecturas de estado.
+2. Antes de enviar, si se dispone de **otro receptor** en monitor a 5745 MHz con el mismo ancho de canal y soporte de radiotap A-MPDU, capturar durante la ventana. Por ejemplo, en un sistema ya autorizado para capturar y con esa interfaz ya configurada, ejecutar la siguiente tubería; terminar con Ctrl-C al concluir la muestra. `LOCAL` y `PEER` son las MAC AWDL del PC y del iPhone en ese ensayo, no sus MAC de infraestructura. No usar `mon0` de la radio transmisora como prueba independiente.
+
+   ```sh
+   timeout --signal=INT 180s tcpdump -i "$MON_PASIVO" -y IEEE802_11_RADIO -s 128 -U -w - |
+     python3 -B tools/medir_ba.py --local "$LOCAL" --peer "$PEER"
+   ```
+
+   El [analizador](../tools/medir_ba.py) resume sin guardar tramas: diálogo de salida por token, éxito con política inmediata y ventana no nula, DELBA, varias secuencias distintas bajo una referencia A-MPDU y bitmap BA comprimido que confirma al menos dos de ellas. `tx_ampdu_ba_after_addba > 0` respalda agregación tras un diálogo observado. Revisar también pérdida de captura y soporte del observador: cero coincidencias sin metadatos A-MPDU, con captura incompleta o sin segunda radio significa **no verificado**.
+3. Mantener AirDrop abierto. Tras **ALTA OK** y dentro de 180 s, ejecutar `python3 -IB tools/par_ensayo_ba.py enviar "$pin"` **sin sudo**. El comando verifica el tamaño y SHA-256 de `target/diagnostico/Hytsidrop-32MB.bin`, usa esos mismos bytes y comprueba el pin en la conexión real antes de `/Ask`. Confirmar HTTP 200 final de `/Upload` y recepción completa.
+   - **Solo si `enviar` indica `Puedes ejecutar reintentar`**, se puede ejecutar manualmente `python3 -IB tools/par_ensayo_ba.py reintentar "$pin"` una vez, con el mismo UID, pin, muestra y alta. No se amplían los 180 s ni hay reenvío automático. El servicio vuelve a verificar las interfaces, el mismo vecino IPv6/MAC, TLS y el MIF del par a 5745 MHz de menos de 2 s antes de conceder el permiso. Si falla la revalidación o vence el plazo, no se envía nada. Se comprueban de nuevo la invocación y la vigencia justo antes de la nueva petición `/Ask`.
+   - Solo habilita el reintento un timeout esperando el estado HTTP de `/Ask` sin datos de ese estado y antes de intentar `/Upload`. No habilitan el reintento el rechazo HTTP, una respuesta parcial, el timeout tras HTTP 200, un fallo al escribir `/Ask`, una desconexión sin resultado o cualquier intento de `/Upload` (también si fallan sus cabeceras o falta la confirmación final). La autorización vive en el buzón local de esa invocación y se basa en el resultado que comunica el cliente local autorizado por la misma conexión que recibió el primer permiso.
+4. En el journal, si sube `socket_accepted` pero no hay `api_start_tx_ba_session`, revisar la asociación de la inyección a la TXQ y el disparo de rtw88. Si hay API pero no `bound`, revisar guardas de mac80211 y admisión de la estación. Si hay `request` y `response_timeout`, comparar por aire: una respuesta válida vista solo por el observador apunta al camino RX/filtros; una solicitud ausente o sin respuesta deja abiertas otras causas. Si `operational` tiene retorno 0 pero falta evidencia por aire, inspeccionar descriptores/firmware y la calidad de captura antes de interpretar el rendimiento. Un `stop` seguido por nuevas generaciones permite distinguir una sesión inestable de una que nunca inició.
+5. Confirmar `Restauración terminada` y la ruta por `wlo1`, según [la guía de restauración](ibss-compact-kernel.md#ensayo-físico-temporal-pc--iphone-14-estándar). El script conserva el estado si falla la restauración del equipo. El journal de las trazas incluye la MAC del par; omitirla al compartirlo.
+
+## Si `/Ask` se atasca tras el alta
+
+En la invocación `34655641112748c4be56ce24daffdf8d` hubo **ALTA OK**, timeout en la espera de `getresponse()` de `/Ask` en el emisor y ningún intento de `/Upload`. El operador indicó que no apareció la solicitud. El mensaje de la versión anterior no distinguía ausencia de estado HTTP de cabeceras incompletas. El alta no certifica el trayecto posterior de la solicitud ni el estado de la app en el teléfono:
+
+- **Antes de `/Ask`:** despertar Bluetooth/AWDL, conectar por IPv6/TCP/TLS y verificar el pin son pasos separados. El error histórico llegó después de estos pasos y de que la escritura local de `/Ask` retornara; esto no confirma entrega al teléfono.
+- **Transporte tras conectar:** cambios de canal o vecino, pérdidas o un problema en el camino TX/RX posterior al alta pueden impedir que llegue la petición o regrese la respuesta. Para distinguirlo en otro ensayo, correlacionar la hora de `/Ask` con ACK y retransmisiones de ese mismo flujo y, si hay observador, con la captura por aire. Los ACK confirman transporte, no que iOS procese la solicitud. La coincidencia temporal con el alta no atribuye el fallo a BA ni a POLLOUT.
+- **Receptor y aprobación:** aunque iOS reciba la petición, la disponibilidad de AirDrop, el procesamiento de la solicitud y la respuesta del usuario pueden retrasar la respuesta. Si no aparece el aviso, no hay evidencia de una aceptación pendiente ni de rechazo. Si aparece y se acepta, pero el emisor no ve HTTP 200, separar el procesamiento del receptor de la ruta de retorno. El timeout de socket de esta fase es de 55 s; no mide cuánto tardó en mostrarse el aviso.
+
+## Validación local
+
+- Parche aplicado con `git apply --check --whitespace=error`; módulo enlazado con MODPOST sobre kernel-devel Fedora `7.3.4-100.fc43.x86_64`, vermagic y tracepoint confirmados. Sin `vmlinux`, se omitió BTF.
+- `cargo test --offline -p filin-rs`: 275 pruebas correctas; compilación de `filin` en release completada.
+- `python3 -B -m unittest discover -s tools -p 'test_medir*.py'`: 22 pruebas correctas, entre ellas capturas sintéticas con flujo inverso, diálogo de token incorrecto, secuencias repetidas, wrap 4095→0 y bitmap insuficiente. `bash -n` y `ensayo_ba.sh check` completados.
+- La validación local no incluyó un ensayo físico. La traza de restauración del segundo ensayo no se revisó aquí.

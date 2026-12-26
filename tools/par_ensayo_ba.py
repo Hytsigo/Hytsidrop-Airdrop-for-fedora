@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""Ancla TLS local y selección del par AWDL actual para el ensayo BA."""
+
+import argparse
+from contextlib import contextmanager
+import hashlib
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+import re
+import socket
+import ssl
+import stat
+import struct
+import subprocess
+import sys
+import time
+from urllib.request import ProxyHandler, build_opener
+
+
+IFACE = "awdl0"
+UNIT = "hytsidrop-ensayo-ba.service"
+PEERS = "http://127.0.0.1:9930/peers"
+HTTP = build_opener(ProxyHandler({}))
+WINDOW = 120
+ALTA_WINDOW = 180
+SAMPLE = Path(__file__).resolve().parents[1] / "target/diagnostico/Hytsidrop-32MB.bin"
+SAMPLE_SIZE = 32 * 1024 * 1024
+SAMPLE_PIN = "ec5a76c24810d8851a46c1ab24d6f66656ab0aa052b190c4ccc6e569273be6dd"
+ASK_TIMEOUT = b"ASK_STATUS_TIMEOUT"
+REVALIDATION_FAILED = b"REVALIDATION_FAILED"
+
+
+def pin_format(value):
+    if not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError("huella SHA-256 inválida")
+    return value
+
+
+def fingerprint(cert):
+    return hashlib.sha256(cert).hexdigest()
+
+
+def endpoint(address, port):
+    if not isinstance(address, str):
+        raise ValueError("IPv6 inválida")
+    ip = ipaddress.IPv6Address(address)
+    if (not ip.is_link_local or ip.scope_id not in (None, IFACE)
+            or type(port) is not int or not 1 <= port <= 65535):
+        raise ValueError("se requiere un endpoint IPv6 link-local en awdl0")
+    return ip.compressed.split("%", 1)[0], port
+
+
+def discovered(results, *, name=None, pin=None):
+    matches = set()
+    for (address, port), cert, label in results:
+        if not cert or (label != name if pin is None else fingerprint(cert) != pin):
+            continue
+        if ipaddress.IPv6Address(address).scope_id != IFACE:
+            raise ValueError("el descubrimiento no está en awdl0")
+        matches.add((endpoint(address, port), fingerprint(cert)))
+    if len(matches) != 1:
+        raise ValueError("sin coincidencia única en awdl0; comprueba el iPhone y reintenta")
+    return matches.pop()
+
+
+def valid_mac(value, local):
+    if not isinstance(value, str):
+        return None
+    mac = value.lower()
+    if (not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac)
+            or int(mac[:2], 16) & 1
+            or mac in {local, "00:00:00:00:00:00", "00:25:00:ff:94:73", "02:25:00:ff:94:73"}):
+        return None
+    return mac
+
+
+def neighbor_mac(rows, address, local):
+    # ip ya restringió la consulta al dispositivo; puede omitir "dev" del JSON.
+    matching = [row for row in object_rows(rows)
+                if row.get("dst") == address and row.get("dev", IFACE) == IFACE]
+    if len(matching) == 1:
+        row = matching[0]
+        if row.get("state") in (["PERMANENT"], ["REACHABLE"]):
+            return valid_mac(row.get("lladdr"), local)
+    return None
+
+
+def neighbor(address, local):
+    rows = json.loads(subprocess.check_output(
+        ["ip", "-j", "-6", "neigh", "show", "to", address, "dev", IFACE], timeout=2))
+    return neighbor_mac(rows, address, local)
+
+
+def fresh_mif(rows, mac):
+    peers = [p for p in object_rows(rows) if str(p.get("mac", "")).lower() == mac]
+    if len(peers) != 1:
+        return False
+    peer = peers[0]
+    if not all(
+            type(age) is int and 0 <= age < 2000
+            for age in (peer.get("last_seen_ms_ago"), peer.get("station_mif_age_ms"))):
+        return False
+    mif = peer.get("station_mif")
+    if not isinstance(mif, dict) or mif.get("frequency_mhz") != 5745:
+        return False
+    ht = mif.get("awdl_ht")
+    # Mismo perfil TLV 7 que exige la captura de alta en awdl_compacto.py.
+    return (isinstance(ht, list) and 8 <= len(ht) <= 11
+            and all(type(b) is int and 0 <= b <= 255 for b in ht)
+            and not ht[4] & 0xe0 and ht[5] != 0 and 0 not in ht[5:-2])
+
+
+def object_rows(rows):
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("tabla de pares o vecinos inválida")
+    return rows
+
+
+def tls_fingerprint(address, port, ifindex):
+    # Solo el handshake en la IPv6 exacta: ninguna petición HTTP privilegiada.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE  # Se autentica por el pin DER, no por PKI/nombre.
+    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as raw:
+        raw.settimeout(3)
+        raw.connect((address, port, 0, ifindex))
+        with context.wrap_socket(raw) as conn:
+            return fingerprint(conn.getpeercert(binary_form=True))
+
+
+def peer_rows():
+    with HTTP.open(PEERS, timeout=2) as response:
+        return json.load(response)
+
+
+def interface_identity(net=Path("/sys/class/net")):
+    links = {}
+    phys = []
+    for name in (IFACE, "mon0", "awdlibss0"):
+        link = net / name
+        index = socket.if_nametoindex(name)
+        mac = (link / "address").read_text().strip()
+        if int((link / "ifindex").read_text()) != index or not valid_mac(mac, None):
+            raise ValueError(f"identidad de interfaz ambigua: {name}")
+        links[name] = {"index": index, "mac": mac}
+        if name != IFACE:
+            phys.append(str((link / "phy80211").resolve(strict=True)))
+    if phys[0] != phys[1] or links["mon0"]["mac"] != links["awdlibss0"]["mac"]:
+        raise ValueError("IBSS y monitor no comparten identidad")
+    return {"links": links, "phy": phys[0]}
+
+
+def verify(address, port, pin, identity, expected_mac=None):
+    if interface_identity() != identity:
+        raise ValueError("cambió la identidad de la interfaz antes de verificar")
+    links = identity["links"]
+    local = links["mon0"]["mac"]
+    mac = neighbor(address, local)
+    if not valid_mac(mac, links[IFACE]["mac"]) or (expected_mac is not None and mac != expected_mac):
+        raise ValueError("vecino unicast ausente o cambiado para esa IPv6 en awdl0")
+    try:
+        observed_pin = tls_fingerprint(address, port, links[IFACE]["index"])
+    except OSError as exc:
+        raise ValueError(f"conexión TCP/TLS con el par en {IFACE}: {exc}") from exc
+    if observed_pin != pin:
+        raise ValueError("el certificado TLS no coincide con el pin previo")
+    try:
+        rows = peer_rows()
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"lectura de /peers local para verificar el MIF: {exc}") from exc
+    if not fresh_mif(rows, mac):
+        raise ValueError("el vecino no tiene MIF válido de menos de 2 s a 5745 MHz")
+    if neighbor(address, local) != mac or interface_identity() != identity:
+        raise ValueError("cambió la asociación IPv6/MAC durante la verificación")
+    return mac
+
+
+def mailbox(invocation, alta=False):
+    if not re.fullmatch(r"[0-9a-f]{32}", invocation):
+        raise ValueError("no hay una invocación válida del ensayo")
+    return "\0hytsidrop-ensayo-ba." + invocation + (".alta" if alta else "")
+
+
+def uid_of(conn):
+    creds = struct.Struct("iII")
+    return creds.unpack(conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, creds.size))[1]
+
+
+def listen(invocation, uid, pin, local):
+    identity = interface_identity()
+    if identity["links"]["mon0"]["mac"] != local:
+        raise ValueError("cambió la MAC del monitor antes de la selección")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server:
+        server.bind(mailbox(invocation))
+        server.listen(4)
+        deadline = time.monotonic() + WINDOW
+        print("Ventana de selección abierta: abre AirDrop en el iPhone y ejecuta el helper verificar.",
+              file=sys.stderr, flush=True)
+        while (remaining := deadline - time.monotonic()) > 0:
+            server.settimeout(remaining)
+            try:
+                conn, _ = server.accept()
+            except TimeoutError:
+                break
+            with conn:
+                if uid_of(conn) != uid:
+                    continue
+                conn.settimeout(min(1, remaining))
+                try:
+                    packet = conn.recv(257)
+                    if not 0 < len(packet) <= 256:
+                        raise ValueError("endpoint ausente o inválido")
+                    addr, port = json.loads(packet)
+                    addr, port = endpoint(addr, port)
+                    mac = verify(addr, port, pin, identity)
+                    if time.monotonic() >= deadline:
+                        break
+                except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
+                    print(f"Selección pendiente: {exc}", file=sys.stderr, flush=True)
+                    try:
+                        conn.send(b"REINTENTA")
+                    except OSError:
+                        pass
+                    continue
+                try:
+                    conn.send(b"OK")
+                except OSError:
+                    continue
+                return {"address": addr, "port": port, "pin": pin, "mac": mac, "identity": identity}
+    raise ValueError("ventana agotada sin un par TLS verificable y MIF reciente")
+
+
+def require_local_user():
+    if not os.getuid() or os.getuid() != os.geteuid():
+        raise ValueError("ejecuta como usuario de la sesión local, sin sudo")
+
+
+def desktop_send():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "desktop"))
+    import send
+    return send
+
+
+def local_find():
+    require_local_user()
+    return desktop_send().find()
+
+
+def current_invocation():
+    return subprocess.check_output(
+        ["systemctl", "show", UNIT, "-p", "InvocationID", "--value"], text=True, timeout=2).strip()
+
+
+def revalidate(selection):
+    verify(*endpoint(selection["address"], selection["port"]), pin_format(selection["pin"]),
+           selection["identity"], selection["mac"])
+
+
+def alta_request(pin, retry):
+    return f"{'reintentar' if retry else 'enviar'} {pin} {SAMPLE_PIN}".encode("ascii")
+
+
+def serve_alta(invocation, uid, selection):
+    pin = pin_format(selection["pin"])
+    ep = endpoint(selection["address"], selection["port"])
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server:
+        server.bind(mailbox(invocation, alta=True))
+        server.listen(4)
+        deadline = time.monotonic() + ALTA_WINDOW
+        grant = json.dumps((*ep, deadline)).encode("ascii")
+        print("ALTA OK: estación IBSS registrada. Ya puedes ejecutar enviar.", flush=True)
+        retry = False
+        while (remaining := deadline - time.monotonic()) > 0:
+            server.settimeout(remaining)
+            try:
+                conn, _ = server.accept()
+            except TimeoutError:
+                break
+            with conn:
+                if uid_of(conn) != uid:
+                    continue
+                try:
+                    conn.settimeout(min(1, remaining))
+                    request = alta_request(pin, retry)
+                    if conn.recv(len(request) + 1) != request:
+                        continue
+                except OSError:
+                    continue
+
+                # Desde aquí un fallo o desconexión cierra el alta para envíos.
+                try:
+                    if time.monotonic() >= deadline:
+                        break
+                    if retry:
+                        try:
+                            revalidate(selection)
+                        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                            print(f"Falló la revalidación BA del par: {exc}",
+                                  file=sys.stderr, flush=True)
+                            remaining = deadline - time.monotonic()
+                            if remaining > 0:
+                                conn.settimeout(min(1, remaining))
+                                conn.sendall(REVALIDATION_FAILED)
+                            break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    conn.settimeout(min(1, remaining))
+                    conn.sendall(grant)
+                    if retry:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    # Solo el cliente que recibió el primer permiso puede
+                    # informar el resultado, en la misma conexión autenticada.
+                    conn.settimeout(remaining)
+                    if conn.recv(len(ASK_TIMEOUT) + 1) != ASK_TIMEOUT:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    conn.settimeout(min(1, remaining))
+                    conn.sendall(b"OK")
+                    retry = True
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    if retry:
+                        print(f"Reintento BA no autorizado: {exc}", file=sys.stderr, flush=True)
+                    break
+        # Conservar la ventana original de transferencia/restauración del servicio.
+        time.sleep(max(0, deadline - time.monotonic()))
+
+
+@contextmanager
+def alta_endpoint(pin, retry):
+    invocation = current_invocation()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:
+        conn.settimeout(3)
+        try:
+            conn.connect(mailbox(invocation, alta=True))
+        except (ConnectionError, ValueError) as exc:
+            raise ValueError("no hay ALTA OK en la invocación actual") from exc
+        if uid_of(conn) != 0:
+            raise ValueError("el buzón de alta no pertenece a root")
+        conn.sendall(alta_request(pin, retry))
+        if retry:
+            conn.settimeout(15)  # Revalidación del par por el servicio.
+        packet = conn.recv(257)
+        if retry and packet == REVALIDATION_FAILED:
+            raise ValueError("falló la revalidación del par; no se inició un nuevo /Ask. "
+                             f"Consulta el journal de {UNIT} para ver la causa.")
+        if not 0 < len(packet) <= 256:
+            raise ValueError("envío no autorizado para este UID, pin, muestra o estado del alta")
+        address, port, deadline = json.loads(packet)
+        if type(deadline) not in (float, int) or not math.isfinite(deadline):
+            raise ValueError("vigencia inválida del alta")
+        yield conn, endpoint(address, port), invocation, deadline
+
+
+def sample_bytes():
+    fd = os.open(SAMPLE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size != SAMPLE_SIZE:
+            raise ValueError("la muestra no es el archivo regular de 32 MiB esperado")
+        data = file.read(SAMPLE_SIZE + 1)
+    if len(data) != SAMPLE_SIZE or fingerprint(data) != SAMPLE_PIN:
+        raise ValueError("el SHA-256 de la muestra no coincide")
+    return data
+
+
+def send_sample(pin, retry=False):
+    require_local_user()
+    data = sample_bytes()
+    with alta_endpoint(pin, retry) as (conn, (address, port), invocation, deadline):
+        sender = desktop_send()
+
+        def before_ask():
+            if current_invocation() != invocation or time.monotonic() >= deadline:
+                raise ValueError("el alta venció o cambió de invocación antes de /Ask")
+
+        try:
+            sender.send(((f"{address}%{IFACE}", port), None, ""), SAMPLE, "Hytsidrop",
+                        expected_pin=pin, payload=data, before_ask=before_ask)
+        except sender.AskResponseTimeout as exc:
+            if not retry and time.monotonic() < deadline:
+                try:
+                    conn.settimeout(min(2, max(0, deadline - time.monotonic())))
+                    conn.sendall(ASK_TIMEOUT)
+                    authorized = conn.recv(3) == b"OK"
+                except OSError:
+                    authorized = False
+                if authorized:
+                    raise RuntimeError(f"{exc} Puedes ejecutar reintentar con el mismo pin "
+                                       "una vez, dentro de la vigencia original del alta.") from exc
+            raise
+
+
+def submit(pin):
+    address = mailbox(current_invocation())
+    ep, _ = discovered(local_find(), pin=pin)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:
+        conn.settimeout(15)
+        conn.connect(address)
+        if uid_of(conn) != 0:
+            raise ValueError("el buzón del ensayo no pertenece a root")
+        conn.send(json.dumps(ep).encode("ascii"))
+        if conn.recv(32) != b"OK":
+            raise ValueError("par todavía no confirmado; vuelve a ejecutar verificar dentro de la ventana")
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    modes = cli.add_subparsers(dest="mode", required=True)
+    modes.add_parser("anclar").add_argument("nombre")
+    modes.add_parser("verificar").add_argument("pin")
+    modes.add_parser("enviar").add_argument("pin")
+    modes.add_parser("reintentar").add_argument("pin")
+    internal = modes.add_parser("escuchar")
+    internal.add_argument("invocation")
+    internal.add_argument("uid", type=int)
+    internal.add_argument("pin")
+    internal.add_argument("local")
+    alta = modes.add_parser("servir-alta")
+    alta.add_argument("invocation")
+    alta.add_argument("uid", type=int)
+    alta.add_argument("selection", type=Path)
+    args = cli.parse_args()
+    try:
+        if args.mode == "anclar":
+            print(discovered(local_find(), name=args.nombre)[1])
+        elif args.mode == "verificar":
+            submit(pin_format(args.pin))
+            print("Par verificado para la captura; espera ALTA OK.")
+        elif args.mode in ("enviar", "reintentar"):
+            send_sample(pin_format(args.pin), retry=args.mode == "reintentar")
+        elif args.mode == "servir-alta":
+            if os.geteuid() != 0 or args.uid <= 0:
+                raise ValueError("se requiere un servicio root y un UID local no root")
+            serve_alta(args.invocation, args.uid, json.loads(args.selection.read_text()))
+        else:
+            if os.geteuid() != 0 or args.uid <= 0:
+                raise ValueError("se requiere un servicio root y un UID local no root")
+            print(json.dumps(listen(args.invocation, args.uid, pin_format(args.pin), args.local)))
+    except (OSError, ValueError, RuntimeError, TypeError, subprocess.SubprocessError) as exc:
+        cli.exit(1, f"Selección BA: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

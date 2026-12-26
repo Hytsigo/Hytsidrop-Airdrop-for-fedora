@@ -1,0 +1,207 @@
+Subject: [PATCH] wifi: rtw88: handle requested AWDL rates on the USB path
+
+Keep the PCI transport and shared core unchanged. Honor a limited set
+of explicit rates on local 8821CU AWDL traffic only when enabled.
+
+---
+diff --git a/drivers/net/wireless/realtek/rtw88/usb.c b/drivers/net/wireless/realtek/rtw88/usb.c
+--- a/drivers/net/wireless/realtek/rtw88/usb.c
++++ b/drivers/net/wireless/realtek/rtw88/usb.c
+@@ -5,6 +5,7 @@
+ #include <linux/module.h>
+ #include <linux/usb.h>
+ #include <linux/mutex.h>
++#include <net/sock.h>
+ #include "main.h"
+ #include "debug.h"
+ #include "mac.h"
+@@ -14,6 +15,32 @@
+ #include "fw.h"
+ #include "ps.h"
+ #include "usb.h"
++
++static bool awdl_rates;
++module_param(awdl_rates, bool, 0444);
++MODULE_PARM_DESC(awdl_rates, "Honor AWDL rates for unregistered peers on 8821CU channel 149 HT40+");
++
++static bool awdl_release;
++module_param(awdl_release, bool, 0444);
++MODULE_PARM_DESC(awdl_release, "Retire eligible AWDL uploads at USB completion without RF status");
++
++/* Aggregate across opted-in USB devices since module load. */
++static atomic64_t selected, oversize, early, completed, errors, delayed, owned;
++
++static int rtw_usb_awdl_stats(char *buf, const struct kernel_param *kp)
++{
++	return sysfs_emit(buf,
++			  "selected=%lld oversize=%lld early=%lld completed=%lld errors=%lld delayed=%lld owned=%lld\n",
++			  atomic64_read(&selected), atomic64_read(&oversize),
++			  atomic64_read(&early), atomic64_read(&completed),
++			  atomic64_read(&errors), atomic64_read(&delayed),
++			  atomic64_read(&owned));
++}
++
++static const struct kernel_param_ops awdl_ops = {
++	.get = rtw_usb_awdl_stats,
++};
++module_param_cb(awdl_stats, &awdl_ops, NULL, 0444);
+ 
+ static bool rtw_switch_usb_mode = true;
+ module_param_named(switch_usb_mode, rtw_switch_usb_mode, bool, 0644);
+@@ -337,6 +364,23 @@
+ 
+ 		/* enqueue to wait for tx report */
+ 		if (info->flags & IEEE80211_TX_CTL_REQ_TX_STATUS) {
++			if (tx_data->awdl_start) {
++				u64 ns = ktime_get_ns() - tx_data->awdl_start;
++
++				atomic64_inc(&completed);
++				if (ns > 20 * NSEC_PER_MSEC)
++					atomic64_inc(&delayed);
++				if (urb->status ||
++				    urb->actual_length != urb->transfer_buffer_length)
++					atomic64_inc(&errors);
++				if (skb->sk && skb->destructor == sock_wfree)
++					atomic64_inc(&owned);
++			}
++			if (tx_data->awdl_release) {
++				/* USB completion is not a radio ACK. */
++				ieee80211_free_txskb(hw, skb);
++				continue;
++			}
+ 			rtw_tx_report_enqueue(rtwdev, skb, tx_data->sn);
+ 			continue;
+ 		}
+@@ -576,6 +620,97 @@
+ 	return qsel;
+ }
+ 
++/* Only override the no-station defaults of rtw_tx_data_pkt_info_update().
++ * Match the live IBSS and an explicit AWDL rate request before skb_push().
++ */
++static bool rtw_usb_awdl_rate(struct rtw_dev *rtwdev,
++			      struct rtw_tx_pkt_info *pkt, struct sk_buff *skb,
++			      u64 *started)
++{
++	static const u8 bssid[ETH_ALEN] __aligned(2) = {
++		0x00, 0x25, 0x00, 0xff, 0x94, 0x73
++	};
++	const struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	const struct ieee80211_hdr *hdr = (const void *)skb->data;
++	const struct ieee80211_tx_rate *rate = &info->control.rates[0];
++	const struct ieee80211_supported_band *band;
++	struct ieee80211_vif *vif = info->control.vif;
++	bool has_sta;
++	int idx = rate->idx;
++
++	if (rtwdev->chip->id != RTW_CHIP_TYPE_8821C ||
++	    !(info->flags & IEEE80211_TX_CTL_INJECTED) ||
++	    !(info->control.flags & IEEE80211_TX_CTRL_RATE_INJECT) ||
++	    info->band != NL80211_BAND_5GHZ || !vif ||
++	    vif->type != NL80211_IFTYPE_ADHOC ||
++	    READ_ONCE(rtwdev->hal.primary_channel) != 149 ||
++	    READ_ONCE(rtwdev->hal.current_channel) != 151 ||
++	    READ_ONCE(rtwdev->hal.current_band_width) != RTW_CHANNEL_WIDTH_40)
++		return false;
++
++	if (pkt->use_rate || pkt->dis_rate_fallback || pkt->ampdu_en ||
++	    pkt->rate != DESC_RATE6M || pkt->rate_id != 6 ||
++	    pkt->bw != RTW_CHANNEL_WIDTH_20 || skb_headlen(skb) < 24 ||
++	    !ieee80211_is_data_present(hdr->frame_control) ||
++	    ieee80211_has_tods(hdr->frame_control) ||
++	    ieee80211_has_fromds(hdr->frame_control) ||
++	    is_multicast_ether_addr(hdr->addr1) ||
++	    !ether_addr_equal(hdr->addr2, vif->addr) ||
++	    !ether_addr_equal(hdr->addr3, bssid))
++		return false;
++
++	rcu_read_lock();
++	has_sta = !!ieee80211_find_sta(vif, hdr->addr1);
++	rcu_read_unlock();
++	if (has_sta)
++		return false;
++
++	band = rtwdev->hw->wiphy->bands[NL80211_BAND_5GHZ];
++	if (!rate->flags && band && idx >= 0 && idx < band->n_bitrates) {
++		switch (band->bitrates[idx].bitrate) {
++		case 240:
++			pkt->rate = DESC_RATE24M;
++			break;
++		case 540:
++			pkt->rate = DESC_RATE54M;
++			break;
++		default:
++			return false;
++		}
++	} else if (idx == 7 && rate->flags == (IEEE80211_TX_RC_MCS |
++					       IEEE80211_TX_RC_40_MHZ_WIDTH)) {
++		pkt->rate = DESC_RATEMCS7;
++		pkt->rate_id = RTW_RATEID_GN_N1SS;
++		pkt->bw = RTW_CHANNEL_WIDTH_40;
++		pkt->short_gi = false;
++	} else {
++		return false;
++	}
++	pkt->use_rate = true;
++	if (pkt->report) {
++		*started = ktime_get_ns();
++		atomic64_inc(&selected);
++		if (skb->len > 1600)
++			atomic64_inc(&oversize);
++	}
++	if (!awdl_release || !pkt->report || skb->len < 1024 ||
++	    !(info->flags & IEEE80211_TX_CTL_REQ_TX_STATUS) ||
++	    (info->flags & IEEE80211_TX_CTL_NO_ACK) ||
++	    info->status_data_idr || info->status_data ||
++	    (skb_shinfo(skb)->tx_flags & SKBTX_ANY_TSTAMP) ||
++	    sk_requests_wifi_status(skb->sk))
++		return false;
++
++	/* Preserve the MAC ACK policy, retries and rate fallback. The core
++	 * already allocated a sequence number. Do not submit a report request
++	 * for it or leave this skb waiting for a firmware event.
++	 */
++	pkt->report = false;
++	pkt->sn = 0;
++	atomic64_inc(&early);
++	return true;
++}
++
+ static int rtw_usb_tx_write(struct rtw_dev *rtwdev,
+ 			    struct rtw_tx_pkt_info *pkt_info,
+ 			    struct sk_buff *skb)
+@@ -583,8 +718,13 @@
+ 	struct rtw_usb *rtwusb = rtw_get_usb_priv(rtwdev);
+ 	const struct rtw_chip_info *chip = rtwdev->chip;
+ 	struct rtw_usb_tx_data *tx_data;
++	bool release = false;
++	u64 started = 0;
+ 	u8 *pkt_desc;
+ 	int ep;
++
++	if (awdl_rates)
++		release = rtw_usb_awdl_rate(rtwdev, pkt_info, skb, &started);
+ 
+ 	pkt_info->qsel = rtw_usb_tx_queue_mapping_to_qsel(skb);
+ 	pkt_desc = skb_push(skb, chip->tx_pkt_desc_sz);
+@@ -594,6 +734,8 @@
+ 	rtw_tx_fill_txdesc_checksum(rtwdev, pkt_info, skb->data);
+ 	tx_data = rtw_usb_get_tx_data(skb);
+ 	tx_data->sn = pkt_info->sn;
++	tx_data->awdl_release = release;
++	tx_data->awdl_start = started;
+ 
+ 	skb_queue_tail(&rtwusb->tx_queue[ep], skb);
+ 
+diff --git a/drivers/net/wireless/realtek/rtw88/usb.h b/drivers/net/wireless/realtek/rtw88/usb.h
+--- a/drivers/net/wireless/realtek/rtw88/usb.h
++++ b/drivers/net/wireless/realtek/rtw88/usb.h
+@@ -59,6 +59,8 @@
+ 
+ struct rtw_usb_tx_data {
+ 	u8 sn;
++	bool awdl_release;
++	u64 awdl_start;
+ };
+ 
+ struct rtw_usb {

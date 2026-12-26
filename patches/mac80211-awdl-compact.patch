@@ -1,0 +1,240 @@
+diff --git a/net/mac80211/debugfs_netdev.c b/net/mac80211/debugfs_netdev.c
+index ddd4010..25a7015 100644
+--- a/net/mac80211/debugfs_netdev.c
++++ b/net/mac80211/debugfs_netdev.c
+@@ -878,7 +878,7 @@ static void add_vlan_files(struct ieee80211_sub_if_data *sdata)
+ 
+ static bool ibss_sta_register;
+ module_param(ibss_sta_register, bool, 0444);
+-MODULE_PARM_DESC(ibss_sta_register, "Enable experimental explicit IBSS HT/WMM station registration via debugfs");
++MODULE_PARM_DESC(ibss_sta_register, "Enable experimental explicit IBSS station registration via debugfs");
+ 
+ static ssize_t ibss_sta_register_write(struct file *file,
+ 				      const char __user *userbuf,
+@@ -889,7 +889,7 @@ static ssize_t ibss_sta_register_write(struct file *file,
+ 		.write = ieee80211_ibss_register_sta,
+ 		.sdata = sdata,
+ 	};
+-	char buf[80]; /* v1: 43-byte header, up to 12 rates and 24 WMM bytes */
++	char buf[80]; /* v1: max 79 bytes; compact v2: max 37 bytes */
+ 
+ 	if (!capable(CAP_NET_ADMIN))
+ 		return -EPERM;
+diff --git a/net/mac80211/debugfs_sta.c b/net/mac80211/debugfs_sta.c
+index b9a9c69..004163f 100644
+--- a/net/mac80211/debugfs_sta.c
++++ b/net/mac80211/debugfs_sta.c
+@@ -72,6 +72,7 @@ static const char * const sta_flag_names[] = {
+ 	FLAG(4ADDR_EVENT),
+ 	FLAG(INSERTED),
+ 	FLAG(IBSS_EXPLICIT),
++	FLAG(IBSS_AWDL),
+ 	FLAG(RATE_CONTROL),
+ 	FLAG(TOFFSET_KNOWN),
+ 	FLAG(MPSP_OWNER),
+diff --git a/net/mac80211/ibss.c b/net/mac80211/ibss.c
+index 76977d9..f40201c 100644
+--- a/net/mac80211/ibss.c
++++ b/net/mac80211/ibss.c
+@@ -499,6 +499,7 @@ int ieee80211_ibss_csa_beacon(struct ieee80211_sub_if_data *sdata,
+ int ieee80211_ibss_finish_csa(struct ieee80211_sub_if_data *sdata, u64 *changed)
+ {
+ 	struct ieee80211_if_ibss *ifibss = &sdata->u.ibss;
++	struct sta_info *sta, *tmp;
+ 	struct cfg80211_bss *cbss;
+ 
+ 	lockdep_assert_wiphy(sdata->local->hw.wiphy);
+@@ -507,6 +508,12 @@ int ieee80211_ibss_finish_csa(struct ieee80211_sub_if_data *sdata, u64 *changed)
+ 	if (ifibss->state != IEEE80211_IBSS_MLME_JOINED)
+ 		return -ENOLINK;
+ 
++	/* Compact evidence is scoped to the old operating channel. */
++	list_for_each_entry_safe(sta, tmp, &sdata->local->sta_list, list) {
++		if (sta->sdata == sdata && test_sta_flag(sta, WLAN_STA_IBSS_AWDL))
++			WARN_ON_ONCE(__sta_info_destroy(sta));
++	}
++
+ 	/* update cfg80211 bss information with the new channel */
+ 	if (!is_zero_ether_addr(ifibss->bssid)) {
+ 		cbss = cfg80211_get_bss(sdata->local->hw.wiphy,
+@@ -619,6 +626,139 @@ ieee80211_ibss_add_sta(struct ieee80211_sub_if_data *sdata, const u8 *bssid,
+ }
+ 
+ #ifdef CONFIG_MAC80211_DEBUGFS
++#define IBSS_AWDL_HDR_LEN 18
++#define IBSS_AWDL_PRIMARY_MHZ 5745
++#define IBSS_AWDL_QOS_UNICAST BIT(0)
++#define IBSS_AWDL_ADDBA_REQ BIT(1)
++
++static int ibss_awdl_rate_mask(const struct ieee80211_supported_band *sband,
++			      const u8 *rates, int nrates, u32 *mask)
++{
++	/* Legacy 5 GHz OFDM rates in 500 kb/s units; no IE basic-rate bit. */
++	static const u8 ofdm[] = { 12, 18, 24, 36, 48, 72, 96, 108 };
++	unsigned int seen = 0;
++	int i, j;
++
++	for (i = 0; i < nrates; i++) {
++		for (j = 0; j < ARRAY_SIZE(ofdm); j++)
++			if (rates[i] == ofdm[j])
++				break;
++		if (j == ARRAY_SIZE(ofdm) || (seen & BIT(j)))
++			return -EINVAL;
++		seen |= BIT(j);
++	}
++
++	if (ieee80211_parse_bitrates(sband, rates, nrates, mask) != nrates)
++		return -EINVAL;
++	return 0;
++}
++
++static ssize_t ieee80211_ibss_register_awdl(struct ieee80211_sub_if_data *sdata,
++					   const u8 *data, int len)
++{
++	struct ieee80211_local *local = sdata->local;
++	struct ieee80211_if_ibss *ifibss = &sdata->u.ibss;
++	struct ieee80211_sta_ht_cap ht = {}, own_cap;
++	const struct ieee80211_supported_band *sband;
++	u8 bssid[ETH_ALEN] __aligned(2), addr[ETH_ALEN] __aligned(2);
++	struct cfg80211_chan_def *oper;
++	struct sta_info *sta;
++	const u8 *tlv;
++	u32 rate_mask, basic_rates;
++	u16 cap;
++	int tlv_len, nrates, err;
++
++	lockdep_assert_wiphy(local->hw.wiphy);
++	if (len < IBSS_AWDL_HDR_LEN)
++		return -EINVAL;
++	tlv_len = data[15];
++	nrates = data[16];
++	if (tlv_len < 8 || tlv_len > 11 || nrates < 1 || nrates > 8 ||
++	    len != IBSS_AWDL_HDR_LEN + tlv_len + nrates ||
++	    data[17] != (IBSS_AWDL_QOS_UNICAST | IBSS_AWDL_ADDBA_REQ) ||
++	    get_unaligned_be16(data + 13) != IBSS_AWDL_PRIMARY_MHZ)
++		return -EINVAL;
++
++	memcpy(bssid, data + 1, ETH_ALEN);
++	memcpy(addr, data + 7, ETH_ALEN);
++	if (!is_valid_ether_addr(addr) || !is_valid_ether_addr(bssid) ||
++	    ether_addr_equal(addr, bssid) ||
++	    ether_addr_equal(addr, sdata->vif.addr))
++		return -EINVAL;
++
++	/* TLV 7: opaque prefix, LE HT capability bits, A-MPDU parameters,
++	 * 1–4 RX MCS octets, opaque suffix. Consume only the first RX octet.
++	 */
++	tlv = data + IBSS_AWDL_HDR_LEN;
++	cap = get_unaligned_le16(tlv + 2);
++	if (!tlv[5] ||
++	    (tlv[4] & ~(IEEE80211_HT_AMPDU_PARM_FACTOR |
++			IEEE80211_HT_AMPDU_PARM_DENSITY)))
++		return -EINVAL;
++
++	if (sdata->vif.type != NL80211_IFTYPE_ADHOC ||
++	    !ieee80211_sdata_running(sdata) || !sdata->vif.cfg.ibss_joined ||
++	    ifibss->state != IEEE80211_IBSS_MLME_JOINED)
++		return -ENETDOWN;
++	oper = &sdata->deflink.conf->chanreq.oper;
++	if (!oper->chan || sdata->vif.bss_conf.csa_active)
++		return -ENETDOWN;
++	if (!ifibss->fixed_bssid || ifibss->privacy || ifibss->control_port ||
++	    !ether_addr_equal(bssid, ifibss->bssid) ||
++	    oper->chan->center_freq != IBSS_AWDL_PRIMARY_MHZ)
++		return -EINVAL;
++	if (oper->chan->band != NL80211_BAND_5GHZ ||
++	    (oper->width != NL80211_CHAN_WIDTH_20 &&
++	     oper->width != NL80211_CHAN_WIDTH_40) ||
++	    local->hw.queues < IEEE80211_NUM_ACS ||
++	    (!local->ops->sta_state && !local->ops->sta_add))
++		return -EOPNOTSUPP;
++
++	sband = local->hw.wiphy->bands[NL80211_BAND_5GHZ];
++	if (!sband || !sband->ht_cap.ht_supported)
++		return -EOPNOTSUPP;
++	own_cap = sband->ht_cap;
++	ieee80211_apply_htcap_overrides(sdata, &own_cap);
++	ht.mcs.rx_mask[0] = tlv[5] & own_cap.mcs.rx_mask[0];
++	if (!ht.mcs.rx_mask[0] ||
++	    !(own_cap.mcs.tx_params & IEEE80211_HT_MCS_TX_DEFINED))
++		return -EOPNOTSUPP;
++	if (oper->width == NL80211_CHAN_WIDTH_40) {
++		if (!(cap & own_cap.cap & IEEE80211_HT_CAP_SUP_WIDTH_20_40) ||
++		    (cap & IEEE80211_HT_CAP_40MHZ_INTOLERANT))
++			return -EOPNOTSUPP;
++		ht.cap = IEEE80211_HT_CAP_SUP_WIDTH_20_40;
++	}
++	ht.ht_supported = true;
++	ht.ampdu_factor = tlv[4] & IEEE80211_HT_AMPDU_PARM_FACTOR;
++	ht.ampdu_density = (tlv[4] & IEEE80211_HT_AMPDU_PARM_DENSITY) >>
++			   IEEE80211_HT_AMPDU_PARM_DENSITY_SHIFT;
++
++	basic_rates = sdata->vif.bss_conf.basic_rates;
++	if (ibss_awdl_rate_mask(sband, tlv + tlv_len, nrates, &rate_mask) ||
++	    !basic_rates || (basic_rates & ~rate_mask))
++		return -EINVAL;
++	if (local->num_sta >= IEEE80211_IBSS_MAX_STA_ENTRIES)
++		return -ENOSPC;
++
++	sta = sta_info_alloc(sdata, addr, GFP_KERNEL);
++	if (!sta)
++		return -ENOMEM;
++	sta->sta.deflink.supp_rates[NL80211_BAND_5GHZ] = rate_mask;
++	sta->sta.deflink.ht_cap = ht;
++	/* Enable QoS from the observations, without a WMM IE or U-APSD. */
++	sta->sta.wme = true;
++	ieee80211_sta_init_nss_bw_capa(&sta->deflink, oper);
++	set_sta_flag(sta, WLAN_STA_IBSS_AWDL);
++	set_sta_flag(sta, WLAN_STA_IBSS_EXPLICIT);
++	sta_info_pre_move_state(sta, IEEE80211_STA_AUTH);
++	sta_info_pre_move_state(sta, IEEE80211_STA_ASSOC);
++	sta_info_pre_move_state(sta, IEEE80211_STA_AUTHORIZED);
++	rate_control_rate_init(&sta->deflink);
++	err = sta_info_insert(sta);
++	return err ? err : len;
++}
++
+ /* Experimental debugfs v1: cell BSSID, peer, primary MHz (BE), raw HT
+  * capability, lengths, rates and WMM vendor payload, preceded by version.
+  */
+@@ -638,6 +778,8 @@ ssize_t ieee80211_ibss_register_sta(struct ieee80211_sub_if_data *sdata,
+ 	int nrates, wmm_len, i, j, err;
+ 
+ 	lockdep_assert_wiphy(local->hw.wiphy);
++	if (len > 0 && data[0] == 2)
++		return ieee80211_ibss_register_awdl(sdata, data, len);
+ 	if (len < 43 || data[0] != 1)
+ 		return -EINVAL;
+ 	BUILD_BUG_ON(sizeof(ht) != 26);
+@@ -1053,6 +1195,11 @@ static void ieee80211_update_sta_info(struct ieee80211_sub_if_data *sdata,
+ 
+ 	rcu_read_lock();
+ 	sta = sta_info_get(sdata, mgmt->sa);
++	/* Don't widen a compact peer's explicitly bounded rate/HT profile. */
++	if (sta && test_sta_flag(sta, WLAN_STA_IBSS_AWDL)) {
++		rcu_read_unlock();
++		return;
++	}
+ 
+ 	if (elems->supp_rates) {
+ 		supp_rates = ieee80211_sta_get_rates(sdata, elems,
+diff --git a/net/mac80211/sta_info.h b/net/mac80211/sta_info.h
+index aad437c..c59eac8 100644
+--- a/net/mac80211/sta_info.h
++++ b/net/mac80211/sta_info.h
+@@ -64,6 +64,7 @@
+  * @WLAN_STA_4ADDR_EVENT: 4-addr event was already sent for this frame.
+  * @WLAN_STA_INSERTED: This station is inserted into the hash table.
+  * @WLAN_STA_IBSS_EXPLICIT: Experimental IBSS peer requiring successful driver insertion.
++ * @WLAN_STA_IBSS_AWDL: IBSS peer bounded by compact AWDL evidence.
+  * @WLAN_STA_RATE_CONTROL: rate control was initialized for this station.
+  * @WLAN_STA_TOFFSET_KNOWN: toffset calculated for this station is valid.
+  * @WLAN_STA_MPSP_OWNER: local STA is owner of a mesh Peer Service Period.
+@@ -99,6 +100,7 @@ enum ieee80211_sta_info_flags {
+ 	WLAN_STA_4ADDR_EVENT,
+ 	WLAN_STA_INSERTED,
+ 	WLAN_STA_IBSS_EXPLICIT,
++	WLAN_STA_IBSS_AWDL,
+ 	WLAN_STA_RATE_CONTROL,
+ 	WLAN_STA_TOFFSET_KNOWN,
+ 	WLAN_STA_MPSP_OWNER,

@@ -1,5 +1,102 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# Hytsidrop
+# Hytsidrop · AirDrop para Fedora
 
-Created in [T3 Code](https://t3.codes).
+Envía un archivo desde Fedora al iPhone y recibe fotos, vídeos y otros archivos desde el menú **Compartir → AirDrop** de iOS. Hytsidrop usa una conexión Wi-Fi directa mediante Apple Wireless Direct Link (AWDL), una ventana GTK 3 y un icono de bandeja.
+
+**Estado experimental.** Se ha probado con Fedora 43, Sway, una RTL8821CU USB y un iPhone 14 estándar. El soporte depende del adaptador, el controlador, el canal permitido en tu región y la versión de iOS. Proyecto independiente de Apple, derivado de [airdropd](NOTICE.md).
+
+[Instalación](#instalación-en-fedora-43) · [Uso](#enviar-y-recibir) · [Diagnóstico](#diagnóstico) · [Desarrollo y recuperación](docs/desarrollo.md) · [Licencia](LICENSE)
+
+## Antes de instalar
+
+- **Wi-Fi dedicado.** El perfil USB utiliza una Realtek RTL8821CU con `rtw88_8821cu`. La interfaz debe admitir monitor e IBSS. Conserva otra conexión para Internet. El perfil interno RTL8821CE es experimental y desconecta esa tarjeta de su red habitual mientras está activo.
+- **Escritorio.** Usa una sesión Wayland con systemd de usuario, NetworkManager, polkit, bandeja y notificaciones. En Sway puedes usar Wofi, Waybar y Mako.
+- **Bluetooth.** Para buscar un destinatario desde el PC hace falta un adaptador BLE activo. La transferencia de archivos viaja por Wi-Fi.
+- **Privacidad.** El emisor compara el certificado TLS de la búsqueda con el que presenta el destino al conectar. Esto no verifica la identidad Apple del dispositivo. Confirma el destinatario y acepta únicamente solicitudes esperadas.
+
+## Instalación en Fedora 43
+
+Desde la cuenta que usará la aplicación, abre una terminal en la sesión gráfica. Esta selección de paquetes usa AppIndicator3. También se admite AyatanaAppIndicator3.
+
+```bash
+sudo dnf install git rust cargo gcc make systemd polkit NetworkManager iw iproute \
+  bluez util-linux policycoreutils python3 python3-gobject python3-dbus \
+  gtk3 libappindicator-gtk3 zenity libnotify xdg-utils desktop-file-utils
+
+git clone https://github.com/Hytsigo/Hytsidrop-Airdrop-for-fedora.git
+cd Hytsidrop-Airdrop-for-fedora
+cargo build --release --locked
+```
+
+Comprueba que `echo "$WAYLAND_DISPLAY"` devuelve una pantalla como `wayland-0`. Revisa los instaladores [de sistema](tools/install-system.sh) y [de usuario](tools/install-user.sh). El primero instala los binarios, el servicio de radio privilegiado y una regla de polkit para la cuenta local activa. El receptor que escribe los archivos se ejecuta como usuario. El segundo instala la aplicación en tu directorio personal.
+
+```bash
+sudo bash tools/install-system.sh "$WAYLAND_DISPLAY" Hytsidrop
+bash tools/install-user.sh
+gtk-launch hytsidrop
+```
+
+El último argumento del primer comando define el nombre visible en AirDrop. Admite de 1 a 63 letras ASCII, números, guiones y guiones bajos. El instalador de sistema vuelve a escribir `/etc/hytsidrop.conf`. Guarda tus ajustes antes de reinstalar. Si cambia la pantalla Wayland, actualiza esa configuración con la radio detenida.
+
+La instalación normal usa el controlador de Fedora. El [perfil USB rápido](docs/usb-rates.md) requiere preparación aparte y un kernel concreto. Los parches del directorio [patches](patches/) son experimentos independientes. Aplicarlos todos juntos puede impedir el funcionamiento de la radio.
+
+## Enviar y recibir
+
+Abre **Hytsidrop** desde el menú de aplicaciones o Wofi en modo `drun`. Si la USB está conectada, la primera apertura manual de la sesión intenta activarla. Si la conectas después, pulsa **Activar**.
+
+### Del PC al iPhone
+
+1. Desbloquea el iPhone, activa Wi-Fi y Bluetooth y selecciona **Todos durante 10 minutos** en AirDrop.
+2. En Hytsidrop, selecciona **Enviar un archivo**, elige el archivo y comprueba el destinatario.
+3. Acepta el aviso en el teléfono. Espera la confirmación final en el PC antes de retirar el adaptador.
+
+### Del iPhone al PC
+
+1. En Fotos o Archivos selecciona uno o varios elementos y pulsa **Compartir → AirDrop → Hytsidrop**, o el nombre que configuraste.
+2. Acepta o rechaza el lote en la ventana, en la notificación o en el diálogo de aprobación. Si Fotos aún está preparando los archivos puede tardar en aparecer la solicitud. Sin respuesta, el receptor rechaza la solicitud pasado aproximadamente un minuto.
+3. Busca los archivos en `~/Descargas/Hytsidrop`. El receptor evita sobrescribir los existentes y necesita espacio libre para los temporales.
+
+**Preferir originales** está activo por defecto. Anuncia capacidades multimedia v3 para reducir conversiones de HEVC, HDR y HEIC. iOS decide qué recursos entrega. Para probar el modo compatible v1, desmarca la opción y vuelve a abrir AirDrop en el iPhone.
+
+Al cerrar la ventana con la radio activa, Hytsidrop permanece en la bandeja. Usa **Desactivar y salir** antes de desconectar la USB. Puedes incluir [las reglas de Sway](desktop/sway.conf) en tu configuración. Con Mako, añade una vez [estas reglas](desktop/mako.conf) y ejecuta `makoctl reload`. En las solicitudes de Hytsidrop el clic izquierdo acepta y el derecho rechaza.
+
+## Diagnóstico
+
+| Síntoma | Comprobación |
+|---|---|
+| No aparece la USB | Ejecuta `bash tools/adapter.sh usb` e `iw list`. Comprueba el controlador, los modos monitor e IBSS y el canal disponible. |
+| El iPhone no aparece | Mantén AirDrop abierto, comprueba que la visibilidad siga vigente y revisa Bluetooth y `ip link show awdl0`. |
+| Falta el aviso de aprobación | Verifica que la interfaz siga activa en la bandeja, la pantalla Wayland y el servidor de notificaciones. |
+| El envío parece detenerse | Revisa el registro de la aplicación. Un HTTP 200 de `/Ask` confirma la aceptación. El de `/Upload` confirma la carga completa. |
+| Empeora la recepción al activar Block Ack | Desmarca **USB · Block Ack experimental** y reactiva el adaptador al terminar la transferencia. |
+
+```bash
+systemctl --user status hytsidrop-ui.service
+systemctl status hytsidrop@usb.service
+journalctl --user -u hytsidrop-ui.service -b -n 80
+journalctl -u hytsidrop@usb.service -b -n 80
+```
+
+Si usas la tarjeta interna, sustituye `@usb` por `@internal`. Oculta nombres, direcciones e identificadores antes de compartir registros.
+
+## Rendimiento y límites
+
+La velocidad de envío es una media desde el inicio de la carga, descontando la cola TCP pendiente. En recepción se estima sobre el crecimiento de los archivos temporales durante los últimos 20 segundos. Para comparar envíos usa bytes originales divididos por los segundos hasta el HTTP final y por 1 000 000.
+
+En una prueba con el iPhone 14 estándar, el [perfil USB experimental](docs/usb-rates.md) completó 61,23 MB en 15,744 s (3,89 MB/s). En sentido inverso se midieron [8,53 MB/s en una recepción](docs/vht80-rtl8821cu.md) con otra configuración. Son ensayos individuales. Sigue pendiente alcanzar 10 MB/s sostenidos en ambas direcciones. El [banco local](docs/rendimiento-envio-local.md) mide el software sin usar la radio.
+
+El formato CPIO ODC admite menos de 8 GiB por archivo. Para archivos mayores el emisor usa la extensión afio large ASCII (`070727`), cuya interoperabilidad con iOS requiere más pruebas. El receptor admite ambas cabeceras y limita a 32 GiB tanto la entrada, incluida la sobrecarga del protocolo, como los datos descomprimidos del lote.
+
+## Estructura del proyecto
+
+| Ruta | Función |
+|---|---|
+| [filin-rs](crates/filin-rs/) | Radio, tramas AWDL, sincronización e interfaz `awdl0`. |
+| [luftlift-rs](crates/luftlift-rs/) | Descubrimiento, TLS, solicitudes de AirDrop y recepción en disco. |
+| [desktop](desktop/) | Interfaz GTK, aprobación, envío, progreso y bandeja. |
+| [tools](tools/) | Instalación, unidades systemd, diagnóstico y pruebas. |
+| [docs](docs/) | [Desarrollo y recuperación](docs/desarrollo.md), [mediciones](docs/velocidad-airdrop.md) y [plan de rendimiento](docs/plan-10-mbs.md). |
+| [reports](reports/) y [research_notes](research_notes/) | Resultados y notas históricas. Consulta la fecha y el perfil de cada ensayo. |
+
+El código de la aplicación se distribuye bajo [GPL-3.0-only](LICENSE). Consulta los [créditos, modificaciones y procedencia](NOTICE.md).

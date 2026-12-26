@@ -1,0 +1,145 @@
+#!/usr/bin/bash
+# Only used by hytsidrop@usb. The system driver and the PCIe radio stay installed.
+set -euo pipefail
+root=/usr/local/libexec/hytsidrop
+fast=$root/usb-rapido
+original_mask=$(umask)
+source "$fast/ensayo_usb_rates.sh"
+session=/run/hytsidrop-usb-rapido
+ko=$fast/rtw88_usb.ko
+original=$root/start-radio
+
+log_fast() { printf 'USB rápido · %s\n' "$*" >&2; }
+
+dedicated_usb() {
+    local nic paths
+    local -a cards=("$driver"/*:*)
+    [[ ${#cards[@]} == 1 && -L ${cards[0]} ]] || return 1
+    nic=$("$root/adapter.sh" usb) || return 1
+    [[ $net/$nic/device -ef ${cards[0]} && ! -e $net/mon0 && ! -e $net/awdl0 &&
+       ! -e $net/awdlibss0 ]] || return 1
+    [[ $(< "$net/$nic/operstate") != up ]] || return 1
+    paths=$(ip -o addr show dev "$nic") || return 1
+    [[ -z $paths ]] || return 1
+    paths=$(ip -4 route show default) || return 1
+    [[ $paths == *" dev wlo1 "* && $paths != *" dev $nic "* ]] || return 1
+    local -a ifaces=("${cards[0]}"/net/*)
+    [[ ${#ifaces[@]} == 1 && ${ifaces[0]##*/} == "$nic" ]]
+}
+
+eligible() {
+    [[ $(uname -r) == "$(< "$fast/kernel")" && -x $fast/filin && -f $ko ]] || return 1
+    absent "$session" && absent "$state" && absent "$selector" &&
+        absent /run/hytsidrop-ensayo-ba && absent "$previous" &&
+        absent /etc/hytsidrop-usb-rapido.disabled || return 1
+    dedicated_usb || return 1
+    ( policy; check_modules; artifacts "$ko" "$fast/filin" )
+}
+
+wait_adapter() {
+    local i
+    for ((i=0;i<60;i++)); do
+        if "$root/adapter.sh" usb >/dev/null 2>&1; then return 0; fi
+        sleep .2
+    done
+    return 1
+}
+
+stock() {
+    if [[ -e $param ]]; then
+        if [[ -d $modules/rtw88_8821cu ]]; then rmmod rtw88_8821cu || return 1; fi
+        rmmod rtw88_usb || return 1
+    fi
+    modprobe rtw88_8821cu || return 1
+    [[ ! -e $param ]] || return 1
+    if [[ -L $(< "$session/card") ]]; then wait_adapter || return 1; fi
+}
+
+cleanup() {
+    [[ -d $session && ! -L $session && -f $session/id && -n ${INVOCATION_ID:-} &&
+       $(< "$session/id") == "$INVOCATION_ID" ]] || return 0
+    if [[ $selector -ef $session/selector && ! -L $selector ]]; then rm -- "$selector"; fi
+    if [[ -f $session/switching ]]; then
+        if [[ -e $param && -d $modules/rtw88_8821cu && -L $(< "$session/card") ]] &&
+           ! dedicated_usb; then
+            # NetworkManager may have connected to another network during shutdown.
+            log_fast 'USB ocupada, se conserva su conexión. El módulo se retira al reiniciar.'
+        else
+            stock || return 1
+        fi
+    fi
+    rm -f -- "$session"/{id,selector,card,switching,loaded,single-ack,retain-pair,data-socket,burst,return-24}
+    rmdir -- "$session"
+}
+
+load_profile() {
+    local uid
+    uid=$(id -u "$RECEIVER_USER") || return 1
+    [[ $uid =~ ^[1-9][0-9]*$ ]] || return 1
+    mkdir -m 0700 -- "$session" || return 1
+    printf '%s\n' "$INVOCATION_ID" > "$session/id" || return 1
+    printf '%s\n' "$driver"/*:* > "$session/card" || return 1
+    printf 'auto:00000\n' > "$session/selector" || return 1
+    setfacl -m "u:$uid:rw-" "$session/selector" || return 1
+    dedicated_usb || return 1
+    touch "$session/switching" || return 1
+    rmmod rtw88_8821cu || return 1
+    rmmod rtw88_usb || return 1
+    insmod "$ko" awdl_rates=1 awdl_release=1 || return 1
+    modprobe rtw88_8821cu || return 1
+    wait_adapter || return 1
+    [[ $(< "$param") == Y && $(< "${param%/*}/awdl_release") == Y ]] || return 1
+    touch "$session/loaded"
+}
+
+start_fast() {
+    [[ -n ${INVOCATION_ID:-} ]] || exit 1
+    if eligible; then
+        if load_profile; then
+            export BIN_DIR=$fast HYTSIDROP_UPLOAD_SELECTOR=$selector
+            export HYTSIDROP_USB_SINGLE_ACK=$session/single-ack
+            export HYTSIDROP_USB_RETAIN_PAIR=$session/retain-pair
+            export HYTSIDROP_USB_RETURN_24=$session/return-24
+            export HYTSIDROP_USB_BURST=$session/burst
+            export HYTSIDROP_USB_DATA_SOCKET=$session/data-socket
+            log_fast 'controlador preparado solo para el adaptador externo'
+        else
+            log_fast 'falló la activación, recuperando el controlador original'
+            cleanup
+        fi
+    else
+        log_fast 'perfil no aplicable, se mantiene el inicio habitual'
+    fi
+    umask "$original_mask"
+    exec "$original" usb
+}
+
+# ExecStartPost runs concurrently with the main script. Publish the selector
+# only after the monitor is on the intended radio and can fit a pair.
+publish() {
+    local i info card
+    for ((i=0;i<180;i++)); do
+        if [[ -e $net/awdl0 ]]; then
+            [[ -f $session/loaded && $(< "$session/id") == "$INVOCATION_ID" ]] || return 0
+            card=$(< "$session/card")
+            [[ $net/mon0/device -ef $card && $net/awdlibss0/device -ef $card ]] || return 1
+            info=$(iw dev awdlibss0 info) || return 1
+            [[ $info == *'channel 149 (5745 MHz), width: 40 MHz, center1: 5755 MHz'* ]] || return 1
+            ip link set dev mon0 mtu 3900 || return 1
+            [[ $(< "$net/mon0/mtu") == 3900 ]] || return 1
+            ln -T -- "$session/selector" "$selector" || return 1
+            if [[ $(getenforce) != Disabled ]]; then restorecon "$selector" || return 1; fi
+            log_fast 'perfil adaptativo activo en 149/HT40+'
+            return 0
+        fi
+        sleep .2
+    done
+    return 1
+}
+
+case ${1:-} in
+    start) start_fast ;;
+    ready) publish || log_fast 'sin agrupación, se conserva el envío habitual' ;;
+    stop) cleanup ;;
+    *) exit 2 ;;
+esac

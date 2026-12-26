@@ -1,0 +1,488 @@
+--- a/drivers/net/wireless/realtek/rtw88/main.c
++++ b/drivers/net/wireless/realtek/rtw88/main.c
+@@ -2174,6 +2174,7 @@
+ 
+ 	spin_lock_init(&rtwdev->txq_lock);
+ 	spin_lock_init(&rtwdev->tx_report.q_lock);
++	rtw_awdl_ba_init(rtwdev);
+ 
+ 	mutex_init(&rtwdev->mutex);
+ 	mutex_init(&rtwdev->hal.tx_power_mutex);
+@@ -2335,6 +2336,7 @@
+ 	}
+ 
+ 	rtw_debugfs_init(rtwdev);
++	rtw_awdl_ba_debugfs(rtwdev);
+ 
+ 	rtwdev->bf_info.bfer_mu_cnt = 0;
+ 	rtwdev->bf_info.bfer_su_cnt = 0;
+--- a/drivers/net/wireless/realtek/rtw88/main.h
++++ b/drivers/net/wireless/realtek/rtw88/main.h
+@@ -2137,6 +2137,26 @@
+ 	char led_name[32];
+ 	struct led_classdev led_cdev;
+ 
++	/* AWDL trial only; changes the offset of bus-private data. */
++	struct {
++		bool enabled;
++		atomic64_t prepared, with_sta, from_txq, ampdu_flag;
++		atomic64_t desc, agg_en, spe_rpt, use_rate, no_fallback, qsel_tid3;
++		atomic64_t rate[128], bw[4];
++		atomic_t usb_peak, report_peak;
++		atomic64_t usb_submit_err, usb_complete_ok, usb_complete_err;
++		atomic64_t usb_batch[4];
++		atomic64_t report_queued, report_ok, report_fail, report_purged;
++		/* The C2H sequence space and report queue are shared by the PHY. */
++		atomic64_t phy_report_collisions, phy_report_unmatched, phy_report_purges;
++		unsigned int pending_sn[64]; /* protected by tx_report.q_lock */
++		bool report_diag;
++		/* Sticky for each nonempty SN, protected by tx_report.q_lock. */
++		bool overlapped_sn[64];
++		atomic64_t enq_mult[8], c2h_mult[8], c2h_overlap;
++		atomic64_t c2h_latency[12], purge_age[12];
++	} awdl_ba;
++
+ 	/* hci related data, must be last */
+ 	u8 priv[] __aligned(sizeof(void *));
+ };
+@@ -2257,7 +2277,9 @@
+ void rtw_power_off(struct rtw_dev *rtwdev);
+ void rtw_core_stop(struct rtw_dev *rtwdev);
+ int rtw_chip_info_setup(struct rtw_dev *rtwdev);
+-int rtw_core_init(struct rtw_dev *rtwdev);
++/* Refuse mixed stock/experimental HCI modules: priv[] moved above. */
++int rtw_core_init_awdl_ba_sn(struct rtw_dev *rtwdev);
++#define rtw_core_init rtw_core_init_awdl_ba_sn
+ void rtw_core_deinit(struct rtw_dev *rtwdev);
+ int rtw_register_hw(struct rtw_dev *rtwdev, struct ieee80211_hw *hw);
+ void rtw_unregister_hw(struct rtw_dev *rtwdev, struct ieee80211_hw *hw);
+--- a/drivers/net/wireless/realtek/rtw88/tx.c
++++ b/drivers/net/wireless/realtek/rtw88/tx.c
+@@ -2,12 +2,157 @@
+ /* Copyright(c) 2018-2019  Realtek Corporation
+  */
+ 
++#include <linux/debugfs.h>
++#include <linux/math64.h>
++#include <linux/moduleparam.h>
++#include <linux/seq_file.h>
++
+ #include "main.h"
+ #include "tx.h"
+ #include "fw.h"
+ #include "ps.h"
+ #include "debug.h"
+ 
++static bool awdl_ba_probe;
++module_param(awdl_ba_probe, bool, 0444);
++MODULE_PARM_DESC(awdl_ba_probe, "Observe experimental RTL8821CU AWDL QoS TID 3 TX");
++
++static bool awdl_ba_report_diag;
++module_param(awdl_ba_report_diag, bool, 0444);
++MODULE_PARM_DESC(awdl_ba_report_diag, "Observe pending TX report SN overlap and age (requires awdl_ba_probe)");
++
++static void rtw_awdl_ba_report_enq(struct rtw_dev *rtwdev, u8 sn)
++{
++	typeof(rtwdev->awdl_ba) *p = &rtwdev->awdl_ba;
++	unsigned int n = p->pending_sn[sn];
++
++	atomic64_inc(&p->enq_mult[min_t(unsigned int, n, ARRAY_SIZE(p->enq_mult)) - 1]);
++	if (n > 1)
++		p->overlapped_sn[sn] = true;
++}
++
++static void rtw_awdl_ba_report_age(atomic64_t *bins, unsigned int count,
++				   struct sk_buff *skb, u64 now)
++{
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	u64 callback_ns;
++	unsigned int bin;
++
++	memcpy(&callback_ns, &info->status.status_driver_data[1], sizeof(callback_ns));
++	bin = fls64(div_u64(now - callback_ns, NSEC_PER_MSEC));
++	atomic64_inc(&bins[min(bin, count - 1)]);
++}
++
++static void rtw_awdl_ba_report_c2h(struct rtw_dev *rtwdev, struct sk_buff *skb,
++				   u8 sn, u64 now)
++{
++	typeof(rtwdev->awdl_ba) *p = &rtwdev->awdl_ba;
++	unsigned int n = p->pending_sn[sn];
++
++	atomic64_inc(&p->c2h_mult[min_t(unsigned int, n, ARRAY_SIZE(p->c2h_mult)) - 1]);
++	if (p->overlapped_sn[sn])
++		atomic64_inc(&p->c2h_overlap);
++	else
++		rtw_awdl_ba_report_age(p->c2h_latency, ARRAY_SIZE(p->c2h_latency), skb, now);
++	/* Retain ambiguity even for the last matching SKB of a reused SN. */
++	if (n == 1)
++		p->overlapped_sn[sn] = false;
++}
++
++static void rtw_awdl_ba_report_show_times(struct seq_file *m, const char *key,
++					  const atomic64_t *bins, unsigned int count)
++{
++	unsigned int i;
++
++	for (i = 0; i + 1 < count; i++)
++		seq_printf(m, "%s_lt_%ums %lld\n", key, 1U << i, atomic64_read(&bins[i]));
++	seq_printf(m, "%s_ge_%ums %lld\n", key, 1U << (i - 1), atomic64_read(&bins[i]));
++}
++
++static void rtw_awdl_ba_report_show(struct seq_file *m, struct rtw_dev *rtwdev)
++{
++	typeof(rtwdev->awdl_ba) *p = &rtwdev->awdl_ba;
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(p->enq_mult); i++) {
++		const char *suffix = i + 1 == ARRAY_SIZE(p->enq_mult) ? "plus" : "";
++
++		seq_printf(m, "phy_report_enq_mult_%u%s %lld\n",
++			   i + 1, suffix, atomic64_read(&p->enq_mult[i]));
++		seq_printf(m, "phy_report_c2h_mult_%u%s %lld\n",
++			   i + 1, suffix, atomic64_read(&p->c2h_mult[i]));
++	}
++	seq_printf(m, "phy_report_c2h_overlap %lld\n", atomic64_read(&p->c2h_overlap));
++	rtw_awdl_ba_report_show_times(m, "phy_report_c2h_latency", p->c2h_latency,
++				     ARRAY_SIZE(p->c2h_latency));
++	rtw_awdl_ba_report_show_times(m, "phy_report_purge_age", p->purge_age,
++				     ARRAY_SIZE(p->purge_age));
++}
++
++void rtw_awdl_ba_init(struct rtw_dev *rtwdev)
++{
++	rtwdev->awdl_ba.enabled = IS_ENABLED(CONFIG_DEBUG_FS) && awdl_ba_probe &&
++		rtwdev->chip->id == RTW_CHIP_TYPE_8821C &&
++		rtwdev->hci.type == RTW_HCI_TYPE_USB;
++	rtwdev->awdl_ba.report_diag = rtwdev->awdl_ba.enabled && awdl_ba_report_diag;
++}
++
++static int rtw_awdl_ba_show(struct seq_file *m, void *unused)
++{
++	struct rtw_dev *rtwdev = m->private;
++	typeof(rtwdev->awdl_ba) *p = &rtwdev->awdl_ba;
++	int i;
++
++#define BA_PRINT(field) seq_printf(m, #field " %lld\n", atomic64_read(&p->field))
++	BA_PRINT(prepared);
++	BA_PRINT(with_sta);
++	BA_PRINT(from_txq);
++	BA_PRINT(ampdu_flag);
++	BA_PRINT(desc);
++	BA_PRINT(agg_en);
++	BA_PRINT(spe_rpt);
++	BA_PRINT(use_rate);
++	BA_PRINT(no_fallback);
++	BA_PRINT(qsel_tid3);
++	BA_PRINT(usb_submit_err);
++	BA_PRINT(usb_complete_ok);
++	BA_PRINT(usb_complete_err);
++	BA_PRINT(report_queued);
++	BA_PRINT(report_ok);
++	BA_PRINT(report_fail);
++	BA_PRINT(report_purged);
++	BA_PRINT(phy_report_collisions);
++	BA_PRINT(phy_report_unmatched);
++	BA_PRINT(phy_report_purges);
++#undef BA_PRINT
++	seq_printf(m, "phy_report_depth %u\nphy_report_peak %d\nusb_ep_peak %d\n",
++		   skb_queue_len_lockless(&rtwdev->tx_report.queue),
++		   atomic_read(&p->report_peak), atomic_read(&p->usb_peak));
++	for (i = 0; i < ARRAY_SIZE(p->rate); i++) {
++		s64 n = atomic64_read(&p->rate[i]);
++
++		if (n)
++			seq_printf(m, "desc_rate_0x%02x %lld\n", i, n);
++	}
++	for (i = 0; i < ARRAY_SIZE(p->bw); i++)
++		seq_printf(m, "desc_bw_%d %lld\n", i, atomic64_read(&p->bw[i]));
++	for (i = 1; i < ARRAY_SIZE(p->usb_batch); i++)
++		seq_printf(m, "usb_ok_batch_%d %lld\n", i, atomic64_read(&p->usb_batch[i]));
++	if (p->report_diag)
++		rtw_awdl_ba_report_show(m, rtwdev);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(rtw_awdl_ba);
++
++void rtw_awdl_ba_debugfs(struct rtw_dev *rtwdev)
++{
++	struct dentry *phy = rtwdev->hw->wiphy->debugfsdir;
++
++	if (rtwdev->awdl_ba.enabled && !IS_ERR_OR_NULL(phy))
++		debugfs_create_file("rtw88_awdl_ba_tx", 0400, phy, rtwdev,
++				    &rtw_awdl_ba_fops);
++}
++
+ static
+ void rtw_tx_stats(struct rtw_dev *rtwdev, struct ieee80211_vif *vif,
+ 		  struct sk_buff *skb)
+@@ -90,6 +235,19 @@
+ 	if (pkt_info->tim_offset)
+ 		tx_desc->w9 |= le32_encode_bits(1, RTW_TX_DESC_W9_TIM_EN) |
+ 			       le32_encode_bits(pkt_info->tim_offset, RTW_TX_DESC_W9_TIM_OFFSET);
++
++	if (rtw_awdl_ba_match(rtwdev, skb, rtwdev->chip->tx_pkt_desc_sz)) {
++		typeof(rtwdev->awdl_ba) *p = &rtwdev->awdl_ba;
++
++		atomic64_inc(&p->desc);
++		atomic64_add(le32_get_bits(tx_desc->w2, RTW_TX_DESC_W2_AGG_EN), &p->agg_en);
++		atomic64_add(le32_get_bits(tx_desc->w2, RTW_TX_DESC_W2_SPE_RPT), &p->spe_rpt);
++		atomic64_add(le32_get_bits(tx_desc->w3, RTW_TX_DESC_W3_USE_RATE), &p->use_rate);
++		atomic64_add(le32_get_bits(tx_desc->w3, RTW_TX_DESC_W3_DISDATAFB), &p->no_fallback);
++		atomic64_add(le32_get_bits(tx_desc->w1, RTW_TX_DESC_W1_QSEL) == 3, &p->qsel_tid3);
++		atomic64_inc(&p->rate[le32_get_bits(tx_desc->w4, RTW_TX_DESC_W4_DATARATE)]);
++		atomic64_inc(&p->bw[le32_get_bits(tx_desc->w5, RTW_TX_DESC_W5_DATA_BW)]);
++	}
+ }
+ EXPORT_SYMBOL(rtw_tx_fill_tx_desc);
+ 
+@@ -189,6 +347,22 @@
+ 	rtw_warn(rtwdev, "failed to get tx report from firmware\n");
+ 
+ 	spin_lock_irqsave(&tx_report->q_lock, flags);
++	if (rtwdev->awdl_ba.enabled && !skb_queue_empty(&tx_report->queue)) {
++		typeof(rtwdev->awdl_ba) *p = &rtwdev->awdl_ba;
++		struct sk_buff *skb;
++		u64 now = p->report_diag ? ktime_get_ns() : 0;
++
++		atomic64_inc(&p->phy_report_purges);
++		skb_queue_walk(&tx_report->queue, skb) {
++			if (p->report_diag)
++				rtw_awdl_ba_report_age(p->purge_age, ARRAY_SIZE(p->purge_age), skb, now);
++			if (rtw_awdl_ba_match(rtwdev, skb, 0))
++				atomic64_inc(&p->report_purged);
++		}
++		memset(p->pending_sn, 0, sizeof(p->pending_sn));
++		if (p->report_diag)
++			memset(p->overlapped_sn, 0, sizeof(p->overlapped_sn));
++	}
+ 	skb_queue_purge(&tx_report->queue);
+ 	spin_unlock_irqrestore(&tx_report->q_lock, flags);
+ }
+@@ -206,6 +380,15 @@
+ 
+ 	spin_lock_irqsave(&tx_report->q_lock, flags);
+ 	__skb_queue_tail(&tx_report->queue, skb);
++	if (rtwdev->awdl_ba.enabled) {
++		if (rtwdev->awdl_ba.pending_sn[sn >> 2]++)
++			atomic64_inc(&rtwdev->awdl_ba.phy_report_collisions);
++		if (rtwdev->awdl_ba.report_diag)
++			rtw_awdl_ba_report_enq(rtwdev, sn >> 2);
++		rtw_awdl_ba_peak(&rtwdev->awdl_ba.report_peak, skb_queue_len(&tx_report->queue));
++		if (rtw_awdl_ba_match(rtwdev, skb, 0))
++			atomic64_inc(&rtwdev->awdl_ba.report_queued);
++	}
+ 	spin_unlock_irqrestore(&tx_report->q_lock, flags);
+ 
+ 	if (rtwdev->chip->id == RTW_CHIP_TYPE_8723D &&
+@@ -239,6 +422,8 @@
+ 	unsigned long flags;
+ 	u8 sn, st;
+ 	u8 *n;
++	bool matched = false;
++	u64 c2h_ns = 0;
+ 
+ 	c2h = get_c2h_from_skb(skb);
+ 
+@@ -253,12 +438,25 @@
+ 	spin_lock_irqsave(&tx_report->q_lock, flags);
++	if (rtwdev->awdl_ba.report_diag)
++		c2h_ns = ktime_get_ns();
+ 	skb_queue_walk_safe(&tx_report->queue, cur, tmp) {
+ 		n = (u8 *)IEEE80211_SKB_CB(cur)->status.status_driver_data;
+ 		if (*n == sn) {
+ 			__skb_unlink(cur, &tx_report->queue);
++			matched = true;
++			if (rtwdev->awdl_ba.enabled) {
++				if (rtwdev->awdl_ba.report_diag)
++					rtw_awdl_ba_report_c2h(rtwdev, cur, sn >> 2, c2h_ns);
++				rtwdev->awdl_ba.pending_sn[sn >> 2]--;
++				if (rtw_awdl_ba_match(rtwdev, cur, 0))
++					atomic64_inc(st ? &rtwdev->awdl_ba.report_fail :
++						     &rtwdev->awdl_ba.report_ok);
++			}
+ 			rtw_tx_report_tx_status(rtwdev, cur, st == 0);
+ 			break;
+ 		}
+ 	}
++	if (rtwdev->awdl_ba.enabled && !matched)
++		atomic64_inc(&rtwdev->awdl_ba.phy_report_unmatched);
+ 	spin_unlock_irqrestore(&tx_report->q_lock, flags);
+ }
+ 
+@@ -444,6 +642,13 @@
+ 	pkt_info->qsel = skb->priority;
+ 	pkt_info->ls = true;
+ 
++	if (rtw_awdl_ba_match(rtwdev, skb, 0)) {
++		atomic64_inc(&rtwdev->awdl_ba.prepared);
++		atomic64_add(!!sta, &rtwdev->awdl_ba.with_sta);
++		atomic64_add(!!(info->flags & IEEE80211_TX_CTL_AMPDU),
++			     &rtwdev->awdl_ba.ampdu_flag);
++	}
++
+ 	/* maybe merge with tx status ? */
+ 	rtw_tx_stats(rtwdev, vif, skb);
+ }
+@@ -614,6 +819,8 @@
+ 	int ret;
+ 
+ 	rtw_txq_check_agg(rtwdev, rtwtxq, skb);
++	if (rtw_awdl_ba_match(rtwdev, skb, 0))
++		atomic64_inc(&rtwdev->awdl_ba.from_txq);
+ 
+ 	rtw_tx_pkt_info_update(rtwdev, &pkt_info, txq->sta, skb);
+ 	ret = rtw_hci_tx_write(rtwdev, &pkt_info, skb);
+--- a/drivers/net/wireless/realtek/rtw88/tx.h
++++ b/drivers/net/wireless/realtek/rtw88/tx.h
+@@ -84,6 +84,45 @@
+ 
+ enum rtw_rsvd_packet_type;
+ 
++static inline bool rtw_awdl_ba_match(struct rtw_dev *rtwdev,
++				    struct sk_buff *skb, unsigned int offset)
++{
++	static const u8 bssid[ETH_ALEN] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
++	const struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	struct ieee80211_hdr *hdr;
++
++	if (!rtwdev->awdl_ba.enabled || !(info->flags & IEEE80211_TX_CTL_INJECTED) ||
++	    info->band != NL80211_BAND_5GHZ || skb_headlen(skb) < offset + 26)
++		return false;
++
++	hdr = (void *)(skb->data + offset);
++	return (hdr->frame_control & cpu_to_le16(IEEE80211_FCTL_FTYPE |
++		IEEE80211_FCTL_STYPE | IEEE80211_FCTL_TODS | IEEE80211_FCTL_FROMDS)) ==
++		cpu_to_le16(IEEE80211_FTYPE_DATA | IEEE80211_STYPE_QOS_DATA) &&
++		!is_multicast_ether_addr(hdr->addr1) &&
++		ether_addr_equal(hdr->addr3, bssid) && ieee80211_get_tid(hdr) == 3;
++}
++
++static inline void rtw_awdl_ba_peak(atomic_t *peak, int len)
++{
++	int prev = atomic_read(peak);
++
++	while (len > prev && !atomic_try_cmpxchg_relaxed(peak, &prev, len))
++		;
++}
++
++static inline void rtw_awdl_ba_report_stamp(struct sk_buff *skb, u64 ns)
++{
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++
++	/* Leave slot 0 (bus data, then the report SN) untouched. */
++	BUILD_BUG_ON(sizeof(info->status.status_driver_data) < sizeof(void *) + sizeof(ns));
++	memcpy(&info->status.status_driver_data[1], &ns, sizeof(ns));
++}
++
++void rtw_awdl_ba_init(struct rtw_dev *rtwdev);
++void rtw_awdl_ba_debugfs(struct rtw_dev *rtwdev);
++
+ void rtw_tx(struct rtw_dev *rtwdev,
+ 	    struct ieee80211_tx_control *control,
+ 	    struct sk_buff *skb);
+--- a/drivers/net/wireless/realtek/rtw88/usb.c
++++ b/drivers/net/wireless/realtek/rtw88/usb.c
+@@ -23,6 +23,8 @@
+ #define RTW_USB_MAX_RXQ_LEN	512
+ 
+ struct rtw_usb_txcb {
++	u8 awdl_count;
++	u8 awdl_batch;
+ 	struct rtw_dev *rtwdev;
+ 	struct sk_buff_head tx_ack_queue;
+ };
+@@ -322,6 +324,21 @@
+ 	struct rtw_dev *rtwdev = txcb->rtwdev;
+ 	struct ieee80211_hw *hw = rtwdev->hw;
++	u64 callback_ns = 0;
++
++	if (rtwdev->awdl_ba.report_diag)
++		callback_ns = ktime_get_ns();
+ 
++	if (txcb->awdl_count) {
++		typeof(rtwdev->awdl_ba) *p = &rtwdev->awdl_ba;
++
++		if (urb->status || urb->actual_length != urb->transfer_buffer_length) {
++			atomic64_add(txcb->awdl_count, &p->usb_complete_err);
++		} else {
++			atomic64_add(txcb->awdl_count, &p->usb_complete_ok);
++			atomic64_inc(&p->usb_batch[txcb->awdl_batch]);
++		}
++	}
++
+ 	while (true) {
+ 		struct sk_buff *skb = skb_dequeue(&txcb->tx_ack_queue);
+ 		struct ieee80211_tx_info *info;
+@@ -337,6 +354,8 @@
+ 
+ 		/* enqueue to wait for tx report */
+ 		if (info->flags & IEEE80211_TX_CTL_REQ_TX_STATUS) {
++			if (rtwdev->awdl_ba.report_diag)
++				rtw_awdl_ba_report_stamp(skb, callback_ns);
+ 			rtw_tx_report_enqueue(rtwdev, skb, tx_data->sn);
+ 			continue;
+ 		}
+@@ -396,6 +415,7 @@
+ 	struct rtw_usb_txcb *txcb;
+ 	struct sk_buff *skb_head;
+ 	struct sk_buff *skb_iter;
++	unsigned int awdl_count = 0;
+ 	int agg_num = 0;
+ 	unsigned int align_next = 0;
+ 	u8 qsel;
+@@ -453,6 +473,19 @@
+ 		rtw_usb_fill_tx_checksum(rtwusb, skb_head, agg_num);
+ 
+ queue:
++	if (rtwdev->awdl_ba.enabled) {
++		unsigned int offset = rtwdev->chip->tx_pkt_desc_sz;
++
++		/* An aggregate's carrier skb is not a mac80211 frame. */
++		if (agg_num) {
++			skb_queue_walk(&txcb->tx_ack_queue, skb_iter)
++				awdl_count += rtw_awdl_ba_match(rtwdev, skb_iter, offset);
++		} else {
++			awdl_count = rtw_awdl_ba_match(rtwdev, skb_head, offset);
++		}
++	}
++	txcb->awdl_count = awdl_count;
++	txcb->awdl_batch = clamp(agg_num, 1, 3);
+ 	skb_queue_tail(&txcb->tx_ack_queue, skb_head);
+ 	tx_desc = (struct rtw_tx_desc *)skb_head->data;
+ 	qsel = le32_get_bits(tx_desc->w1, RTW_TX_DESC_W1_QSEL);
+@@ -460,6 +493,8 @@
+ 	ret = rtw_usb_write_port(rtwdev, qsel, skb_head,
+ 				 rtw_usb_write_port_tx_complete, txcb);
+ 	if (ret) {
++		if (awdl_count)
++			atomic64_add(awdl_count, &rtwdev->awdl_ba.usb_submit_err);
+ 		ieee80211_purge_tx_queue(rtwdev->hw, &txcb->tx_ack_queue);
+ 		kfree(txcb);
+ 		return false;
+@@ -583,6 +618,8 @@
+ 	struct rtw_usb *rtwusb = rtw_get_usb_priv(rtwdev);
+ 	const struct rtw_chip_info *chip = rtwdev->chip;
+ 	struct rtw_usb_tx_data *tx_data;
++	unsigned long flags;
++	struct sk_buff_head *queue;
+ 	u8 *pkt_desc;
+ 	int ep;
+ 
+@@ -595,7 +632,15 @@
+ 	tx_data = rtw_usb_get_tx_data(skb);
+ 	tx_data->sn = pkt_info->sn;
+ 
+-	skb_queue_tail(&rtwusb->tx_queue[ep], skb);
++	queue = &rtwusb->tx_queue[ep];
++	if (rtw_awdl_ba_match(rtwdev, skb, chip->tx_pkt_desc_sz)) {
++		spin_lock_irqsave(&queue->lock, flags);
++		__skb_queue_tail(queue, skb);
++		rtw_awdl_ba_peak(&rtwdev->awdl_ba.usb_peak, skb_queue_len(queue));
++		spin_unlock_irqrestore(&queue->lock, flags);
++	} else {
++		skb_queue_tail(queue, skb);
++	}
+ 
+ 	return 0;
+ }

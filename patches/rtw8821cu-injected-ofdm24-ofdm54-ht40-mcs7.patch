@@ -1,0 +1,45 @@
+--- a/drivers/net/wireless/realtek/rtw88/tx.c
++++ b/drivers/net/wireless/realtek/rtw88/tx.c
+@@ -401,6 +401,42 @@
+ 		pkt_info->rate = fix_rate;
+ 		pkt_info->dis_rate_fallback = true;
+ 		pkt_info->use_rate = true;
++	} else if (!sta && rtwdev->hci.type == RTW_HCI_TYPE_USB &&
++		   rtwdev->chip->id == RTW_CHIP_TYPE_8821C &&
++		   (info->flags & IEEE80211_TX_CTL_INJECTED) &&
++		   (info->control.flags & IEEE80211_TX_CTRL_RATE_INJECT) &&
++		   info->band == NL80211_BAND_5GHZ &&
++		   !is_multicast_ether_addr(hdr->addr1)) {
++		const struct ieee80211_tx_rate *tx_rate = &info->control.rates[0];
++		const struct ieee80211_supported_band *band =
++			hw->wiphy->bands[NL80211_BAND_5GHZ];
++		int idx = tx_rate->idx;
++
++		/* mac80211 translates radiotap legacy RATE to a band index. */
++		if (!tx_rate->flags && band && idx >= 0 && idx < band->n_bitrates) {
++			switch (band->bitrates[idx].bitrate) {
++			case 240:
++				pkt_info->rate = DESC_RATE24M;
++				break;
++			case 540:
++				pkt_info->rate = DESC_RATE54M;
++				break;
++			default:
++				return;
++			}
++		} else if (tx_rate->flags == (IEEE80211_TX_RC_MCS |
++					     IEEE80211_TX_RC_40_MHZ_WIDTH) &&
++			   idx == 7) {
++			if (READ_ONCE(rtwdev->hal.current_band_width) != RTW_CHANNEL_WIDTH_40)
++				return;
++			pkt_info->rate = DESC_RATEMCS7;
++			pkt_info->rate_id = RTW_RATEID_GN_N1SS;
++			pkt_info->bw = RTW_CHANNEL_WIDTH_40;
++			pkt_info->short_gi = false;
++		} else {
++			return;
++		}
++		pkt_info->use_rate = true;
+ 	}
+ }
+ 

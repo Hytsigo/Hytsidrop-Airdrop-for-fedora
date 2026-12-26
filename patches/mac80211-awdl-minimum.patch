@@ -1,0 +1,40 @@
+--- a/net/mac80211/ibss.c
++++ b/net/mac80211/ibss.c
+@@ -673,7 +673,8 @@
+ 		return -EINVAL;
+ 	tlv_len = data[15];
+ 	nrates = data[16];
+-	if (tlv_len < 8 || tlv_len > 11 || nrates < 1 || nrates > 8 ||
++	if (tlv_len < 8 || tlv_len > 11 || nrates > 8 ||
++	    (data[0] == 2 ? nrates == 0 : nrates != 0) ||
+ 	    len != IBSS_AWDL_HDR_LEN + tlv_len + nrates ||
+ 	    data[17] != (IBSS_AWDL_QOS_UNICAST | IBSS_AWDL_ADDBA_REQ) ||
+ 	    get_unaligned_be16(data + 13) != IBSS_AWDL_PRIMARY_MHZ)
+@@ -735,8 +736,16 @@
+ 			   IEEE80211_HT_AMPDU_PARM_DENSITY_SHIFT;
+ 
+ 	basic_rates = sdata->vif.bss_conf.basic_rates;
+-	if (ibss_awdl_rate_mask(sband, tlv + tlv_len, nrates, &rate_mask) ||
+-	    !basic_rates || (basic_rates & ~rate_mask))
++	/* Version 3 carries no legacy IEs. Use only the mandatory set
++	 * selected by mac80211 for this band, as for a new IBSS peer.
++	 * Never expand that set to satisfy a nonstandard cell.
++	 */
++	if (data[0] == 3)
++		rate_mask = ieee80211_mandatory_rates(local->hw.wiphy->bands[NL80211_BAND_5GHZ]);
++	else if (ibss_awdl_rate_mask(sband, tlv + tlv_len, nrates,
++				     &rate_mask))
++		return -EINVAL;
++	if (!rate_mask || !basic_rates || (basic_rates & ~rate_mask))
+ 		return -EINVAL;
+ 	if (local->num_sta >= IEEE80211_IBSS_MAX_STA_ENTRIES)
+ 		return -ENOSPC;
+@@ -778,7 +787,7 @@
+ 	int nrates, wmm_len, i, j, err;
+ 
+ 	lockdep_assert_wiphy(local->hw.wiphy);
+-	if (len > 0 && data[0] == 2)
++	if (len > 0 && (data[0] == 2 || data[0] == 3))
+ 		return ieee80211_ibss_register_awdl(sdata, data, len);
+ 	if (len < 43 || data[0] != 1)
+ 		return -EINVAL;

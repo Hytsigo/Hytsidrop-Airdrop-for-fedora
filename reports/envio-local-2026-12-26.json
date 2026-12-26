@@ -1,0 +1,529 @@
+{
+  "date": "2026-12-26",
+  "scope": "Virtual TAP / veth, IPv6 TCP TLS. No RF or iPhone.",
+  "integrity": "SHA-256 checked by the local TLS sink for every run",
+  "mtu": 1450,
+  "rows": [
+    {
+      "policy": "fixed",
+      "size": 33554432,
+      "elapsed": 6.9244,
+      "MB_s": 4.846,
+      "sndbuf": 262144,
+      "slots": 11,
+      "wide": 0,
+      "rate_limit_mbit_s": 120,
+      "delay_ms": 12,
+      "tcp_window_clamp": null,
+      "run": 1,
+      "relay": {
+        "qos": 24407,
+        "eagain": 2475,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "lowat",
+      "size": 33554432,
+      "elapsed": 3.7662,
+      "MB_s": 8.909,
+      "sndbuf": 4194304,
+      "slots": 11,
+      "wide": 0,
+      "rate_limit_mbit_s": 120,
+      "delay_ms": 12,
+      "tcp_window_clamp": null,
+      "run": 2,
+      "relay": {
+        "qos": 24385,
+        "eagain": 11018,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "lowat",
+      "size": 33554432,
+      "elapsed": 3.7116,
+      "MB_s": 9.041,
+      "sndbuf": 4194304,
+      "slots": 11,
+      "wide": 1,
+      "rate_limit_mbit_s": 120,
+      "delay_ms": 12,
+      "tcp_window_clamp": null,
+      "run": 3,
+      "relay": {
+        "qos": 24386,
+        "eagain": 11752,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "lowat",
+      "size": 33554432,
+      "elapsed": 3.7117,
+      "MB_s": 9.04,
+      "sndbuf": 4194304,
+      "slots": 11,
+      "wide": 1,
+      "rate_limit_mbit_s": 120,
+      "delay_ms": 12,
+      "tcp_window_clamp": null,
+      "run": 4,
+      "relay": {
+        "qos": 24387,
+        "eagain": 11732,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "lowat",
+      "size": 33554432,
+      "elapsed": 3.7688,
+      "MB_s": 8.903,
+      "sndbuf": 4194304,
+      "slots": 11,
+      "wide": 0,
+      "rate_limit_mbit_s": 120,
+      "delay_ms": 12,
+      "tcp_window_clamp": null,
+      "run": 5,
+      "relay": {
+        "qos": 24385,
+        "eagain": 10989,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "fixed",
+      "size": 33554432,
+      "elapsed": 6.9253,
+      "MB_s": 4.845,
+      "sndbuf": 262144,
+      "slots": 11,
+      "wide": 0,
+      "rate_limit_mbit_s": 120,
+      "delay_ms": 12,
+      "tcp_window_clamp": null,
+      "run": 6,
+      "relay": {
+        "qos": 24406,
+        "eagain": 2541,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "fixed",
+      "size": 33554432,
+      "elapsed": 5.0225,
+      "MB_s": 6.681,
+      "sndbuf": 262144,
+      "slots": 15,
+      "wide": 0,
+      "rate_limit_mbit_s": 120,
+      "delay_ms": 12,
+      "tcp_window_clamp": null,
+      "run": 1,
+      "relay": {
+        "qos": 24406,
+        "eagain": 2637,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "lowat",
+      "size": 33554432,
+      "elapsed": 2.7809,
+      "MB_s": 12.066,
+      "sndbuf": 4194304,
+      "slots": 15,
+      "wide": 0,
+      "rate_limit_mbit_s": 120,
+      "delay_ms": 12,
+      "tcp_window_clamp": null,
+      "run": 2,
+      "relay": {
+        "qos": 24384,
+        "eagain": 11111,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "lowat",
+      "size": 33554432,
+      "elapsed": 2.7835,
+      "MB_s": 12.055,
+      "sndbuf": 4194304,
+      "slots": 15,
+      "wide": 1,
+      "rate_limit_mbit_s": 120,
+      "delay_ms": 12,
+      "tcp_window_clamp": null,
+      "run": 3,
+      "relay": {
+        "qos": 24385,
+        "eagain": 11175,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "lowat",
+      "size": 33554432,
+      "elapsed": 2.7745,
+      "MB_s": 12.094,
+      "sndbuf": 4194304,
+      "slots": 15,
+      "wide": 1,
+      "rate_limit_mbit_s": 120,
+      "delay_ms": 12,
+      "tcp_window_clamp": null,
+      "run": 4,
+      "relay": {
+        "qos": 24385,
+        "eagain": 11286,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "lowat",
+      "size": 33554432,
+      "elapsed": 2.7829,
+      "MB_s": 12.057,
+      "sndbuf": 4194304,
+      "slots": 15,
+      "wide": 0,
+      "rate_limit_mbit_s": 120,
+      "delay_ms": 12,
+      "tcp_window_clamp": null,
+      "run": 5,
+      "relay": {
+        "qos": 24384,
+        "eagain": 10909,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "fixed",
+      "size": 33554432,
+      "elapsed": 4.977,
+      "MB_s": 6.742,
+      "sndbuf": 262144,
+      "slots": 15,
+      "wide": 0,
+      "rate_limit_mbit_s": 120,
+      "delay_ms": 12,
+      "tcp_window_clamp": null,
+      "run": 6,
+      "relay": {
+        "qos": 24408,
+        "eagain": 2698,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "fixed",
+      "size": 33554432,
+      "elapsed": 4.707,
+      "MB_s": 7.129,
+      "sndbuf": 262144,
+      "slots": 16,
+      "wide": 0,
+      "rate_limit_mbit_s": 120,
+      "delay_ms": 12,
+      "tcp_window_clamp": null,
+      "run": 1,
+      "relay": {
+        "qos": 24406,
+        "eagain": 2751,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "lowat",
+      "size": 33554432,
+      "elapsed": 2.5854,
+      "MB_s": 12.978,
+      "sndbuf": 4194304,
+      "slots": 16,
+      "wide": 0,
+      "rate_limit_mbit_s": 120,
+      "delay_ms": 12,
+      "tcp_window_clamp": null,
+      "run": 2,
+      "relay": {
+        "qos": 24383,
+        "eagain": 11245,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "lowat",
+      "size": 33554432,
+      "elapsed": 2.5984,
+      "MB_s": 12.913,
+      "sndbuf": 4194304,
+      "slots": 16,
+      "wide": 1,
+      "rate_limit_mbit_s": 120,
+      "delay_ms": 12,
+      "tcp_window_clamp": null,
+      "run": 3,
+      "relay": {
+        "qos": 24384,
+        "eagain": 10648,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "lowat",
+      "size": 33554432,
+      "elapsed": 2.581,
+      "MB_s": 13.0,
+      "sndbuf": 4194304,
+      "slots": 16,
+      "wide": 1,
+      "rate_limit_mbit_s": 120,
+      "delay_ms": 12,
+      "tcp_window_clamp": null,
+      "run": 4,
+      "relay": {
+        "qos": 24384,
+        "eagain": 10773,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "lowat",
+      "size": 33554432,
+      "elapsed": 2.5844,
+      "MB_s": 12.984,
+      "sndbuf": 4194304,
+      "slots": 16,
+      "wide": 0,
+      "rate_limit_mbit_s": 120,
+      "delay_ms": 12,
+      "tcp_window_clamp": null,
+      "run": 5,
+      "relay": {
+        "qos": 24384,
+        "eagain": 11228,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "fixed",
+      "size": 33554432,
+      "elapsed": 4.6989,
+      "MB_s": 7.141,
+      "sndbuf": 262144,
+      "slots": 16,
+      "wide": 0,
+      "rate_limit_mbit_s": 120,
+      "delay_ms": 12,
+      "tcp_window_clamp": null,
+      "run": 6,
+      "relay": {
+        "qos": 24406,
+        "eagain": 2742,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "lowat",
+      "size": 134217728,
+      "elapsed": 14.6031,
+      "MB_s": 9.191,
+      "sndbuf": 1847808,
+      "full_seconds_MB": [
+        7.7,
+        9.142,
+        9.486,
+        9.765,
+        9.781,
+        9.257,
+        9.126,
+        9.126,
+        9.06,
+        9.044,
+        9.142,
+        9.175,
+        9.781,
+        9.814
+      ],
+      "slots": 11,
+      "wide": 0,
+      "rate_limit_mbit_s": 120,
+      "delay_ms": 12,
+      "tcp_window_clamp": 420480,
+      "run": 1,
+      "relay": {
+        "qos": 97664,
+        "eagain": 45980,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "lowat",
+      "size": 134217728,
+      "elapsed": 10.6695,
+      "MB_s": 12.58,
+      "sndbuf": 1838592,
+      "full_seconds_MB": [
+        11.207,
+        12.468,
+        12.698,
+        12.698,
+        12.698,
+        12.665,
+        12.698,
+        12.73,
+        12.681,
+        12.73
+      ],
+      "slots": 15,
+      "wide": 0,
+      "rate_limit_mbit_s": 120,
+      "delay_ms": 12,
+      "tcp_window_clamp": 420480,
+      "run": 1,
+      "relay": {
+        "qos": 97660,
+        "eagain": 47796,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "lowat",
+      "size": 134217728,
+      "elapsed": 9.9856,
+      "MB_s": 13.441,
+      "sndbuf": 1843200,
+      "full_seconds_MB": [
+        12.157,
+        13.599,
+        13.599,
+        13.615,
+        13.566,
+        13.615,
+        13.599,
+        13.615,
+        13.599
+      ],
+      "slots": 16,
+      "wide": 0,
+      "rate_limit_mbit_s": 120,
+      "delay_ms": 12,
+      "tcp_window_clamp": 420480,
+      "run": 1,
+      "relay": {
+        "qos": 97663,
+        "eagain": 48426,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "fixed",
+      "size": 2097152,
+      "elapsed": 6.6785,
+      "MB_s": 0.314,
+      "sndbuf": 262144,
+      "full_seconds_MB": [
+        0.197,
+        0.328,
+        0.344,
+        0.344,
+        0.344,
+        0.328
+      ],
+      "slots": 16,
+      "wide": 0,
+      "delay_ms": 100,
+      "rate_limit_mbit_s": 3,
+      "tcp_window_clamp": 420480,
+      "run": 1,
+      "relay": {
+        "qos": 1522,
+        "eagain": 1511,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "lowat",
+      "size": 2097152,
+      "elapsed": 6.6751,
+      "MB_s": 0.314,
+      "sndbuf": 1022976,
+      "full_seconds_MB": [
+        0.197,
+        0.328,
+        0.344,
+        0.344,
+        0.344,
+        0.344
+      ],
+      "slots": 16,
+      "wide": 0,
+      "delay_ms": 100,
+      "rate_limit_mbit_s": 3,
+      "tcp_window_clamp": 420480,
+      "run": 2,
+      "relay": {
+        "qos": 1525,
+        "eagain": 1548,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "lowat",
+      "size": 2097152,
+      "elapsed": 6.6751,
+      "MB_s": 0.314,
+      "sndbuf": 1027584,
+      "full_seconds_MB": [
+        0.197,
+        0.328,
+        0.344,
+        0.344,
+        0.344,
+        0.344
+      ],
+      "slots": 16,
+      "wide": 0,
+      "delay_ms": 100,
+      "rate_limit_mbit_s": 3,
+      "tcp_window_clamp": 420480,
+      "run": 3,
+      "relay": {
+        "qos": 1525,
+        "eagain": 1608,
+        "dropped": 0
+      }
+    },
+    {
+      "policy": "fixed",
+      "size": 2097152,
+      "elapsed": 6.6792,
+      "MB_s": 0.314,
+      "sndbuf": 262144,
+      "full_seconds_MB": [
+        0.197,
+        0.328,
+        0.344,
+        0.344,
+        0.344,
+        0.328
+      ],
+      "slots": 16,
+      "wide": 0,
+      "delay_ms": 100,
+      "rate_limit_mbit_s": 3,
+      "tcp_window_clamp": 420480,
+      "run": 4,
+      "relay": {
+        "qos": 1522,
+        "eagain": 1495,
+        "dropped": 0
+      }
+    }
+  ]
+}

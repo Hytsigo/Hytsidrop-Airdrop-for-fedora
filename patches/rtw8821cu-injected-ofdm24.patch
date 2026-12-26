@@ -1,0 +1,31 @@
+--- a/drivers/net/wireless/realtek/rtw88/tx.c
++++ b/drivers/net/wireless/realtek/rtw88/tx.c
+@@ -396,6 +396,28 @@
+ 	pkt_info->stbc = stbc;
+ 	pkt_info->ldpc = ldpc;
+ 
++	/* Honor an explicit legacy OFDM 24 Mb/s request for injected
++	 * unicast data on 8821CU. Leave management, associated stations
++	 * and all other rates on the existing path.
++	 */
++	if (!sta && rtwdev->hci.type == RTW_HCI_TYPE_USB &&
++	    rtwdev->chip->id == RTW_CHIP_TYPE_8821C &&
++	    (info->flags & IEEE80211_TX_CTL_INJECTED) &&
++	    (info->control.flags & IEEE80211_TX_CTRL_RATE_INJECT) &&
++	    info->band == NL80211_BAND_5GHZ &&
++	    !is_multicast_ether_addr(hdr->addr1) &&
++	    !info->control.rates[0].flags) {
++		const struct ieee80211_supported_band *band =
++			hw->wiphy->bands[NL80211_BAND_5GHZ];
++		int idx = info->control.rates[0].idx;
++
++		if (band && idx >= 0 && idx < band->n_bitrates &&
++		    band->bitrates[idx].bitrate == 240) {
++			pkt_info->rate = DESC_RATE24M;
++			pkt_info->use_rate = true;
++		}
++	}
++
+ 	fix_rate = dm_info->fix_rate;
+ 	if (fix_rate < DESC_RATE_MAX) {
+ 		pkt_info->rate = fix_rate;

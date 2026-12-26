@@ -1,0 +1,57 @@
+--- a/net/mac80211/agg-tx.c
++++ b/net/mac80211/agg-tx.c
+@@ -61,7 +61,43 @@
+  */
+ 
+ static char ibss_tx_ba[128];
+-module_param_string(ibss_tx_ba, ibss_tx_ba, sizeof(ibss_tx_ba), 0444);
++static bool ibss_tx_ba_bound;
++
++/* Parameter writes are serialized by the module parameter lock. Publish
++ * one immutable binding after the PHY has been enumerated.
++ */
++static int ibss_ba_set(const char *val, const struct kernel_param *kp)
++{
++	char canonical[sizeof(ibss_tx_ba)];
++	u8 addr[ETH_ALEN] __aligned(2);
++	unsigned int phy;
++	int pos = 0, len;
++
++	if (!val || !*val || READ_ONCE(ibss_tx_ba_bound))
++		return -EINVAL;
++	if (sscanf(val, "phy%u/awdlibss0/%n", &phy, &pos) != 1 ||
++	    !pos || !mac_pton(val + pos, addr) || !is_valid_ether_addr(addr))
++		return -EINVAL;
++	len = scnprintf(canonical, sizeof(canonical),
++			"phy%u/awdlibss0/%pM/3/00:25:00:ff:94:73", phy, addr);
++	if (!sysfs_streq(val, canonical))
++		return -EINVAL;
++	memcpy(ibss_tx_ba, canonical, len + 1);
++	smp_store_release(&ibss_tx_ba_bound, true);
++	return 0;
++}
++
++static int ibss_ba_get(char *buf, const struct kernel_param *kp)
++{
++	return scnprintf(buf, PAGE_SIZE, "%s", ibss_tx_ba);
++}
++
++static const struct kernel_param_ops ibss_ba_ops = {
++	.set = ibss_ba_set,
++	.get = ibss_ba_get,
++};
++
++module_param_cb(ibss_tx_ba, &ibss_ba_ops, NULL, 0644);
+ MODULE_PARM_DESC(ibss_tx_ba, "Experimental IBSS TX BA: phy/ifname/peer/TID/alternate-BSSID");
+ 
+ static atomic_t ibss_ba_generation = ATOMIC_INIT(0);
+@@ -74,7 +110,8 @@
+ 
+ 	lockdep_assert_wiphy(sta->local->hw.wiphy);
+ 
+-	if (!ibss_tx_ba[0] || sdata->vif.type != NL80211_IFTYPE_ADHOC ||
++	if (!smp_load_acquire(&ibss_tx_ba_bound) ||
++	    sdata->vif.type != NL80211_IFTYPE_ADHOC ||
+ 	    !sdata->dev || !READ_ONCE(sta->uploaded) ||
+ 	    !READ_ONCE(sta->sta.wme) ||
+ 	    !test_sta_flag(sta, WLAN_STA_AUTHORIZED) ||

@@ -1,0 +1,132 @@
+--- a/drivers/net/wireless/realtek/rtw88/main.h
++++ b/drivers/net/wireless/realtek/rtw88/main.h
+@@ -637,3 +637,4 @@
+ 	bool bt_null;
+ 	bool awdl_ht40_selected;
++	bool awdl_usb_release;
+ };
+@@ -2148,3 +2149,5 @@
+ 		atomic64_t desc_short_gi;
++		atomic64_t usb_release_selected, usb_released, usb_release_err;
++		atomic64_t usb_sock_owned, usb_sock_truesize;
+ 		atomic64_t prepared, with_sta, from_txq, ampdu_flag;
+ 		atomic64_t desc, agg_en, spe_rpt, use_rate, no_fallback, qsel_tid3;
+@@ -2283,5 +2286,5 @@
+ /* Refuse mixed stock/experimental HCI modules: priv[] moved above. */
+-int rtw_core_init_awdl_ba_ht40_sn(struct rtw_dev *rtwdev);
+-#define rtw_core_init rtw_core_init_awdl_ba_ht40_sn
++int rtw_core_init_awdl_ba_usb_release(struct rtw_dev *rtwdev);
++#define rtw_core_init rtw_core_init_awdl_ba_usb_release
+ void rtw_core_deinit(struct rtw_dev *rtwdev);
+ int rtw_register_hw(struct rtw_dev *rtwdev, struct ieee80211_hw *hw);
+--- a/drivers/net/wireless/realtek/rtw88/tx.c
++++ b/drivers/net/wireless/realtek/rtw88/tx.c
+@@ -7,3 +7,4 @@
+ #include <linux/moduleparam.h>
+ #include <linux/seq_file.h>
++#include <net/sock.h>
+ 
+@@ -23,3 +24,7 @@
+ 					     struct sk_buff *skb);
+ 
++static bool awdl_ba_usb_release;
++module_param(awdl_ba_usb_release, bool, 0444);
++MODULE_PARM_DESC(awdl_ba_usb_release, "Retire AWDL BA HT40 monitor data at USB completion without TX feedback");
++
+ static bool awdl_ba_report_diag;
+@@ -131,3 +136,8 @@
+ 	BA_PRINT(usb_complete_ok);
+ 	BA_PRINT(usb_complete_err);
++	BA_PRINT(usb_release_selected);
++	BA_PRINT(usb_released);
++	BA_PRINT(usb_release_err);
++	BA_PRINT(usb_sock_owned);
++	BA_PRINT(usb_sock_truesize);
+ 	BA_PRINT(report_queued);
+@@ -669,6 +679,3 @@
+ 	      is_multicast_ether_addr(hdr->addr1);
+ 
+-	if (info->flags & IEEE80211_TX_CTL_REQ_TX_STATUS)
+-		rtw_tx_report_enable(rtwdev, pkt_info);
+-
+ 	pkt_info->bmc = bmc;
+@@ -800,3 +807,5 @@
+ 	rtw_tx_pkt_info_update(rtwdev, &pkt_info, control->sta, skb);
++	if (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_REQ_TX_STATUS)
++		rtw_tx_report_enable(rtwdev, &pkt_info);
+ 	ret = rtw_hci_tx_write(rtwdev, &pkt_info, skb);
+ 	if (ret) {
+@@ -885,4 +894,27 @@
+ 	atomic64_inc(&p->ht40_selected);
+ }
+ 
++/* Allocate a report SN only for frames which will actually wait for C2H.
++ * Keep REQ_TX_STATUS intact: stock non-report USB completion invents ACK.
++ */
++static void rtw_awdl_txq_report(struct rtw_dev *rtwdev, struct sk_buff *skb,
++				struct rtw_tx_pkt_info *pkt_info)
++{
++	const struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++
++	if (!(info->flags & IEEE80211_TX_CTL_REQ_TX_STATUS))
++		return;
++	if (awdl_ba_usb_release && pkt_info->awdl_ht40_selected &&
++	    !(info->flags & IEEE80211_TX_CTL_NO_ACK) &&
++	    !info->status_data_idr && !info->status_data &&
++	    !(skb_shinfo(skb)->tx_flags & SKBTX_ANY_TSTAMP) &&
++	    !sk_requests_wifi_status(skb->sk)) {
++		pkt_info->awdl_usb_release = true;
++		atomic64_inc(&rtwdev->awdl_ba.usb_release_selected);
++		return;
++	}
++
++	rtw_tx_report_enable(rtwdev, pkt_info);
++}
++
+ static int rtw_txq_push_skb(struct rtw_dev *rtwdev,
+@@ -898,4 +930,5 @@
+ 		rtw_awdl_ba_select_ht40(rtwdev, txq, skb, &pkt_info);
+ 	}
++	rtw_awdl_txq_report(rtwdev, skb, &pkt_info);
+ 	ret = rtw_hci_tx_write(rtwdev, &pkt_info, skb);
+ 	if (ret) {
+--- a/drivers/net/wireless/realtek/rtw88/usb.h
++++ b/drivers/net/wireless/realtek/rtw88/usb.h
+@@ -60,3 +60,4 @@
+ struct rtw_usb_tx_data {
+ 	u8 sn;
++	bool awdl_usb_release;
+ };
+--- a/drivers/net/wireless/realtek/rtw88/usb.c
++++ b/drivers/net/wireless/realtek/rtw88/usb.c
+@@ -6,3 +6,4 @@
+ #include <linux/usb.h>
+ #include <linux/mutex.h>
++#include <net/sock.h>
+ #include "main.h"
+@@ -354,4 +354,20 @@
+ 		/* enqueue to wait for tx report */
+ 		if (info->flags & IEEE80211_TX_CTL_REQ_TX_STATUS) {
++			typeof(rtwdev->awdl_ba) *p = &rtwdev->awdl_ba;
++
++			if (rtw_awdl_ba_match(rtwdev, skb, 0) &&
++			    skb->sk && skb->destructor == sock_wfree) {
++				atomic64_inc(&p->usb_sock_owned);
++				atomic64_add(skb->truesize, &p->usb_sock_truesize);
++			}
++			if (tx_data->awdl_usb_release) {
++				if (urb->status || urb->actual_length != urb->transfer_buffer_length)
++					atomic64_inc(&p->usb_release_err);
++				else
++					atomic64_inc(&p->usb_released);
++				/* No RF result, even for a successful URB. */
++				ieee80211_free_txskb(hw, skb);
++				continue;
++			}
+ 			if (rtwdev->awdl_ba.report_diag)
+ 				rtw_awdl_ba_report_stamp(skb, callback_ns);
+@@ -634,3 +650,4 @@
+ 	tx_data = rtw_usb_get_tx_data(skb);
+ 	tx_data->sn = pkt_info->sn;
++	tx_data->awdl_usb_release = pkt_info->awdl_usb_release;
+ 

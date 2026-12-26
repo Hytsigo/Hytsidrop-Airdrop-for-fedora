@@ -1,0 +1,50 @@
+--- a/net/mac80211/sta_info.h
++++ b/net/mac80211/sta_info.h
+@@ -66,3 +66,4 @@
+  * @WLAN_STA_IBSS_EXPLICIT: Experimental IBSS peer requiring successful driver insertion.
+  * @WLAN_STA_IBSS_AWDL: IBSS peer bounded by compact AWDL evidence.
++ * @WLAN_STA_AWDL_SGI40: v3 intersection for private TX BA selection only.
+  * @WLAN_STA_RATE_CONTROL: rate control was initialized for this station.
+@@ -102,3 +103,4 @@
+ 	WLAN_STA_IBSS_EXPLICIT,
+ 	WLAN_STA_IBSS_AWDL,
++	WLAN_STA_AWDL_SGI40,
+ 	WLAN_STA_RATE_CONTROL,
+--- a/net/mac80211/ibss.c
++++ b/net/mac80211/ibss.c
+@@ -760,3 +760,10 @@
+ 	ieee80211_sta_init_nss_bw_capa(&sta->deflink, oper);
+ 	set_sta_flag(sta, WLAN_STA_IBSS_AWDL);
++	/* Do not change deflink.ht_cap: firmware RA must stay identical. */
++	if (data[0] == 3 && oper->width == NL80211_CHAN_WIDTH_40 &&
++	    oper->center_freq1 == 5755 &&
++	    (cap & own_cap.cap & IEEE80211_HT_CAP_SGI_40) &&
++	    own_cap.mcs.tx_params == IEEE80211_HT_MCS_TX_DEFINED &&
++	    (ht.mcs.rx_mask[0] & BIT(7)))
++		set_sta_flag(sta, WLAN_STA_AWDL_SGI40);
+ 	set_sta_flag(sta, WLAN_STA_IBSS_EXPLICIT);
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -3994,3 +3994,13 @@
+ }
+ EXPORT_SYMBOL_GPL(ieee80211_awdl_ba_txq_operational);
++
++/* Same RCU section and TXQ as the operational check. */
++bool ieee80211_awdl_ba_sgi40(struct ieee80211_sta *peer);
++bool ieee80211_awdl_ba_sgi40(struct ieee80211_sta *peer)
++{
++	struct sta_info *sta = container_of(peer, struct sta_info, sta);
++
++	return test_sta_flag(sta, WLAN_STA_AWDL_SGI40);
++}
++EXPORT_SYMBOL_GPL(ieee80211_awdl_ba_sgi40);
+ 
+--- a/net/mac80211/debugfs_sta.c
++++ b/net/mac80211/debugfs_sta.c
+@@ -73,5 +73,6 @@
+ 	FLAG(INSERTED),
+ 	FLAG(IBSS_EXPLICIT),
+ 	FLAG(IBSS_AWDL),
++	FLAG(AWDL_SGI40),
+ 	FLAG(RATE_CONTROL),
+ 	FLAG(TOFFSET_KNOWN),

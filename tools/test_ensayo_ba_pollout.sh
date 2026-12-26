@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Offline: never run the real artifact, service or radio checks.
+source "$(dirname -- "${BASH_SOURCE[0]}")/ensayo_ba.sh"
+
+check_artifacts() {
+    printf 'preflight: %s/%s/%s\n' "$rtw_probe" "$pollout_qos" "$ht40_mcs7"
+    exit 0
+}
+getent() { [[ $* == 'passwd 1000' ]]; }
+
+pin=$(printf '%064d' 0)
+[[ $(main) == 'preflight: 0/0/0' ]]
+[[ $(main check --rtw88-probe) == 'preflight: 1/0/0' ]]
+[[ $(main check --rtw88-probe --pollout-qos) == 'preflight: 1/1/0' ]]
+[[ $(main run 1000 "$pin" --pollout-qos --rtw88-probe) == 'preflight: 1/1/0' ]]
+[[ $(main run 1000 "$pin" --ht40-mcs7 --rtw88-probe) == 'preflight: 1/0/1' ]]
+
+reject() {
+    local message=$1 output
+    shift
+    if output=$(main "$@" 2>&1); then die "Se aceptó $*"; fi
+    [[ $output == *"$message"* ]]
+}
+reject 'requiere --rtw88-probe' check --pollout-qos
+reject 'requiere --rtw88-probe' run 1000 "$pin" --pollout-qos
+reject 'Opción repetida: --pollout-qos' check --rtw88-probe --pollout-qos --pollout-qos
+reject 'requiere --rtw88-probe' check --ht40-mcs7
+reject 'incompatible con --pollout-qos' check --rtw88-probe --ht40-mcs7 --pollout-qos
+reject 'Opción repetida: --ht40-mcs7' check --rtw88-probe --ht40-mcs7 --ht40-mcs7
+reject 'desconocido' check --rtw88-probe --typo
+
+for variant in --usb-control --usb-release; do
+    [[ $(main check --rtw88-probe --ht40-mcs7 "$variant") == 'preflight: 1/0/1' ]]
+    reject 'requiere --ht40-mcs7' check --rtw88-probe "$variant"
+    reject 'único modo USB' check --rtw88-probe --ht40-mcs7 "$variant" "$variant"
+done
+reject 'único modo USB' check --ht40-mcs7 --rtw88-probe --usb-control --usb-release
+reject 'requiere --ht40-mcs7' check --rtw88-probe --ba-window
+reject 'Opción repetida: --ba-window' check --ba-window --ba-window
+[[ $(main check --ba-window --ht40-mcs7 --rtw88-probe --usb-release) == 'preflight: 1/0/1' ]]
+for sgi in --sgi-control --sgi40; do
+    reject 'SGI requiere' check --rtw88-probe --ht40-mcs7 "$sgi"
+    for mode in --usb-release --usb-control; do
+        [[ $(main check --ht40-mcs7 --rtw88-probe "$mode" "$sgi") == 'preflight: 1/0/1' ]]
+    done
+done
+reject 'único modo SGI' check --sgi-control --sgi40
+control=$(render_override 0)
+[[ $(render_override 0 1) == "$control"$'\n'"Environment=$window_var=1" ]]
+flag_env_ok 1 "$window_var=1" "$window_var"
+if flag_env_ok 0 "$window_var=1" "$window_var"; then die 'Variable BA inesperada ignorada'; fi
+variant=$(render_override 1)
+[[ $control != *"$pollout_var"* ]]
+[[ $variant == "$control"$'\n'"Environment=$pollout_var=1" ]]
+
+baseline=$'HYTSIDROP_TX_POLLOUT_EXPERIMENT=1\nHYTSIDROP_TX_BA=1'
+pollout_env_ok 0 "$baseline"
+pollout_env_ok 1 "$baseline"$'\n'"$pollout_var=1"
+for environment in "$baseline" "$pollout_var=0" "$pollout_var=10" "$pollout_var=1"$'\n'"$pollout_var=1"; do
+    if pollout_env_ok 1 "$environment"; then die 'Se aceptó un entorno incorrecto para la variante'; fi
+done
+if pollout_env_ok 0 "$pollout_var=1"; then die 'La verificación de control/rollback aceptó la variable'; fi
+printf '%s\n' 'OK: opciones, drop-in y entorno efectivo POLLOUT QoS'

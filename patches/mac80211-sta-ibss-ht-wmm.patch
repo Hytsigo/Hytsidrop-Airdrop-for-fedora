@@ -1,0 +1,241 @@
+diff --git a/net/mac80211/debugfs_netdev.c b/net/mac80211/debugfs_netdev.c
+index 6aba224..ddd4010 100644
+--- a/net/mac80211/debugfs_netdev.c
++++ b/net/mac80211/debugfs_netdev.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <linux/kernel.h>
++#include <linux/capability.h>
+ #include <linux/device.h>
+ #include <linux/hex.h>
+ #include <linux/if.h>
+@@ -14,6 +15,7 @@
+ #include <linux/netdevice.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/slab.h>
++#include <linux/moduleparam.h>
+ #include <linux/notifier.h>
+ #include <net/mac80211.h>
+ #include <net/cfg80211.h>
+@@ -874,9 +876,38 @@ static void add_vlan_files(struct ieee80211_sub_if_data *sdata)
+ 			    sdata, &num_mcast_sta_vlan_ops);
+ }
+ 
++static bool ibss_sta_register;
++module_param(ibss_sta_register, bool, 0444);
++MODULE_PARM_DESC(ibss_sta_register, "Enable experimental explicit IBSS HT/WMM station registration via debugfs");
++
++static ssize_t ibss_sta_register_write(struct file *file,
++				      const char __user *userbuf,
++				      size_t count, loff_t *ppos)
++{
++	struct ieee80211_sub_if_data *sdata = file->private_data;
++	struct ieee80211_if_write_sdata_data data = {
++		.write = ieee80211_ibss_register_sta,
++		.sdata = sdata,
++	};
++	char buf[80]; /* v1: 43-byte header, up to 12 rates and 24 WMM bytes */
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (*ppos)
++		return -EINVAL;
++
++	return wiphy_locked_debugfs_write(sdata->local->hw.wiphy,
++					  file, buf, sizeof(buf), userbuf, count,
++					  ieee80211_if_write_sdata_handler, &data);
++}
++
++_IEEE80211_IF_FILE_OPS(ibss_sta_register, NULL, ibss_sta_register_write);
++
+ static void add_ibss_files(struct ieee80211_sub_if_data *sdata)
+ {
+ 	DEBUGFS_ADD_MODE(tsf, 0600);
++	if (ibss_sta_register)
++		DEBUGFS_ADD_MODE(ibss_sta_register, 0200);
+ }
+ 
+ #ifdef CONFIG_MAC80211_MESH
+diff --git a/net/mac80211/debugfs_sta.c b/net/mac80211/debugfs_sta.c
+index ef75255..b9a9c69 100644
+--- a/net/mac80211/debugfs_sta.c
++++ b/net/mac80211/debugfs_sta.c
+@@ -71,6 +71,7 @@ static const char * const sta_flag_names[] = {
+ 	FLAG(SP),
+ 	FLAG(4ADDR_EVENT),
+ 	FLAG(INSERTED),
++	FLAG(IBSS_EXPLICIT),
+ 	FLAG(RATE_CONTROL),
+ 	FLAG(TOFFSET_KNOWN),
+ 	FLAG(MPSP_OWNER),
+diff --git a/net/mac80211/ibss.c b/net/mac80211/ibss.c
+index d74b664..76977d9 100644
+--- a/net/mac80211/ibss.c
++++ b/net/mac80211/ibss.c
+@@ -19,6 +19,7 @@
+ #include <linux/if_arp.h>
+ #include <linux/etherdevice.h>
+ #include <linux/rtnetlink.h>
++#include <linux/unaligned.h>
+ #include <net/mac80211.h>
+ 
+ #include "ieee80211_i.h"
+@@ -617,6 +618,110 @@ ieee80211_ibss_add_sta(struct ieee80211_sub_if_data *sdata, const u8 *bssid,
+ 	return ieee80211_ibss_finish_sta(sta);
+ }
+ 
++#ifdef CONFIG_MAC80211_DEBUGFS
++/* Experimental debugfs v1: cell BSSID, peer, primary MHz (BE), raw HT
++ * capability, lengths, rates and WMM vendor payload, preceded by version.
++ */
++ssize_t ieee80211_ibss_register_sta(struct ieee80211_sub_if_data *sdata,
++				   const char *buf, int len)
++{
++	const u8 *data = (const u8 *)buf;
++	struct cfg80211_chan_def *oper;
++	struct ieee80211_local *local = sdata->local;
++	struct ieee80211_if_ibss *ifibss = &sdata->u.ibss;
++	const struct ieee80211_supported_band *sband;
++	u8 bssid[ETH_ALEN] __aligned(2), addr[ETH_ALEN] __aligned(2);
++	const u8 *rates, *wmm;
++	struct ieee80211_ht_cap ht;
++	struct sta_info *sta;
++	u32 rate_mask, ac_mask = 0;
++	int nrates, wmm_len, i, j, err;
++
++	lockdep_assert_wiphy(local->hw.wiphy);
++	if (len < 43 || data[0] != 1)
++		return -EINVAL;
++	BUILD_BUG_ON(sizeof(ht) != 26);
++	memcpy(bssid, data + 1, ETH_ALEN);
++	memcpy(addr, data + 7, ETH_ALEN);
++	memcpy(&ht, data + 15, sizeof(ht));
++	nrates = data[41];
++	wmm_len = data[42];
++	if (nrates < 1 || nrates > 12 || (wmm_len != 7 && wmm_len != 24) ||
++	    len != 43 + nrates + wmm_len || !is_valid_ether_addr(addr) ||
++	    !is_valid_ether_addr(bssid) || ether_addr_equal(addr, bssid) ||
++	    ether_addr_equal(addr, sdata->vif.addr) ||
++	    !get_unaligned_le32(ht.mcs.rx_mask))
++		return -EINVAL;
++	rates = data + 43;
++	wmm = rates + nrates;
++	if (memcmp(wmm, "\x00\x50\xf2\x02", 4) || wmm[5] != 1 ||
++	    wmm[4] != (wmm_len == 24))
++		return -EINVAL;
++	if (wmm_len == 24) {
++		for (i = 8; i < 24; i += 4) {
++			if (!(wmm[i] & 0x0f))
++				return -EINVAL;
++			ac_mask |= BIT((wmm[i] >> 5) & 3);
++		}
++		if (ac_mask != 0xf)
++			return -EINVAL;
++	}
++	for (i = 0; i < nrates; i++)
++		for (j = 0; j < i; j++)
++			if ((rates[i] & 0x7f) == (rates[j] & 0x7f))
++				return -EINVAL;
++
++	if (sdata->vif.type != NL80211_IFTYPE_ADHOC ||
++	    !ieee80211_sdata_running(sdata) || !sdata->vif.cfg.ibss_joined ||
++	    ifibss->state != IEEE80211_IBSS_MLME_JOINED)
++		return -ENETDOWN;
++	oper = &sdata->deflink.conf->chanreq.oper;
++	if (!oper->chan)
++		return -ENETDOWN;
++	if (!ifibss->fixed_bssid || ifibss->privacy || ifibss->control_port ||
++	    !ether_addr_equal(bssid, ifibss->bssid) ||
++	    oper->chan->center_freq != get_unaligned_be16(data + 13))
++		return -EINVAL;
++	if ((oper->chan->band != NL80211_BAND_2GHZ &&
++	     oper->chan->band != NL80211_BAND_5GHZ) ||
++	    (oper->width != NL80211_CHAN_WIDTH_20 &&
++	     oper->width != NL80211_CHAN_WIDTH_40) ||
++	    local->hw.queues < IEEE80211_NUM_ACS ||
++	    (!local->ops->sta_state && !local->ops->sta_add))
++		return -EOPNOTSUPP;
++	sband = local->hw.wiphy->bands[oper->chan->band];
++	if (!sband || !sband->ht_cap.ht_supported)
++		return -EOPNOTSUPP;
++	if (ieee80211_parse_bitrates(sband, rates, nrates, &rate_mask) != nrates ||
++	    (sdata->vif.bss_conf.basic_rates & ~rate_mask))
++		return -EINVAL;
++	if (local->num_sta >= IEEE80211_IBSS_MAX_STA_ENTRIES)
++		return -ENOSPC;
++
++	sta = sta_info_alloc(sdata, addr, GFP_KERNEL);
++	if (!sta)
++		return -ENOMEM;
++	sta->sta.deflink.supp_rates[sband->band] = rate_mask;
++	sta->sta.wme = true;
++	ieee80211_ht_cap_ie_to_sta_ht_cap(sdata, &sband->ht_cap, &ht,
++					 &sta->deflink);
++	if (!sta->sta.deflink.ht_cap.ht_supported ||
++	    !get_unaligned_le32(sta->sta.deflink.ht_cap.mcs.rx_mask)) {
++		sta_info_free(local, sta);
++		return -EOPNOTSUPP;
++	}
++	ieee80211_sta_init_nss_bw_capa(&sta->deflink, oper);
++	set_sta_flag(sta, WLAN_STA_IBSS_EXPLICIT);
++	/* Same state transitions as a discovered peer in an open IBSS. */
++	sta_info_pre_move_state(sta, IEEE80211_STA_AUTH);
++	sta_info_pre_move_state(sta, IEEE80211_STA_ASSOC);
++	sta_info_pre_move_state(sta, IEEE80211_STA_AUTHORIZED);
++	rate_control_rate_init(&sta->deflink);
++	err = sta_info_insert(sta);
++	return err ? err : len;
++}
++#endif
++
+ static int ieee80211_sta_active_ibss(struct ieee80211_sub_if_data *sdata)
+ {
+ 	struct ieee80211_local *local = sdata->local;
+diff --git a/net/mac80211/ieee80211_i.h b/net/mac80211/ieee80211_i.h
+index 5590dd4..423c1cb 100644
+--- a/net/mac80211/ieee80211_i.h
++++ b/net/mac80211/ieee80211_i.h
+@@ -2055,6 +2055,8 @@ int ieee80211_ibss_csa_beacon(struct ieee80211_sub_if_data *sdata,
+ int ieee80211_ibss_finish_csa(struct ieee80211_sub_if_data *sdata,
+ 			      u64 *changed);
+ void ieee80211_ibss_stop(struct ieee80211_sub_if_data *sdata);
++ssize_t ieee80211_ibss_register_sta(struct ieee80211_sub_if_data *sdata,
++				   const char *buf, int len);
+ 
+ /* OCB code */
+ void ieee80211_ocb_work(struct ieee80211_sub_if_data *sdata);
+diff --git a/net/mac80211/sta_info.c b/net/mac80211/sta_info.c
+index e81cd15..b04c73c 100644
+--- a/net/mac80211/sta_info.c
++++ b/net/mac80211/sta_info.c
+@@ -877,7 +877,8 @@ static int sta_info_insert_drv_state(struct ieee80211_local *local,
+ 		return 0;
+ 	}
+ 
+-	if (sdata->vif.type == NL80211_IFTYPE_ADHOC) {
++	if (sdata->vif.type == NL80211_IFTYPE_ADHOC &&
++	    !test_sta_flag(sta, WLAN_STA_IBSS_EXPLICIT)) {
+ 		sdata_info(sdata,
+ 			   "failed to move IBSS STA %pM to state %d (%d) - keeping it anyway\n",
+ 			   sta->sta.addr, state + 1, err);
+diff --git a/net/mac80211/sta_info.h b/net/mac80211/sta_info.h
+index 55d239c..aad437c 100644
+--- a/net/mac80211/sta_info.h
++++ b/net/mac80211/sta_info.h
+@@ -63,6 +63,7 @@
+  *	reply to other uAPSD trigger frames or PS-Poll.
+  * @WLAN_STA_4ADDR_EVENT: 4-addr event was already sent for this frame.
+  * @WLAN_STA_INSERTED: This station is inserted into the hash table.
++ * @WLAN_STA_IBSS_EXPLICIT: Experimental IBSS peer requiring successful driver insertion.
+  * @WLAN_STA_RATE_CONTROL: rate control was initialized for this station.
+  * @WLAN_STA_TOFFSET_KNOWN: toffset calculated for this station is valid.
+  * @WLAN_STA_MPSP_OWNER: local STA is owner of a mesh Peer Service Period.
+@@ -97,6 +98,7 @@ enum ieee80211_sta_info_flags {
+ 	WLAN_STA_SP,
+ 	WLAN_STA_4ADDR_EVENT,
+ 	WLAN_STA_INSERTED,
++	WLAN_STA_IBSS_EXPLICIT,
+ 	WLAN_STA_RATE_CONTROL,
+ 	WLAN_STA_TOFFSET_KNOWN,
+ 	WLAN_STA_MPSP_OWNER,

@@ -1,0 +1,13 @@
+[Unit]
+Description=Hytsidrop (%i)
+After=NetworkManager.service airdropd.service hytsidrop-v2.service
+Conflicts=airdropd.service hytsidrop-v2.service
+
+[Service]
+EnvironmentFile=/etc/hytsidrop.conf
+Environment=BIN_DIR=/usr/local/libexec/hytsidrop LUFTLIFT_BIN=/usr/local/libexec/hytsidrop/luftlift
+Environment=HYTSI_SEPARATE_IBSS=1 HYTSIDROP_STREAM=1 AIRDROP_CONFIRM_UI=zenity CONFIRM_INCOMING=1
+ExecStart=/usr/local/libexec/hytsidrop/start-radio %i
+KillMode=mixed
+TimeoutStopSec=25
+MemoryMax=2G

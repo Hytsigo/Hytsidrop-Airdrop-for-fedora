@@ -1,0 +1,128 @@
+{
+  "date": "2026-12-26",
+  "units": "MB/s",
+  "airdrop": {
+    "direction": "pc-to-iphone14",
+    "file_bytes": 61227027,
+    "upload_bytes": 61222731,
+    "seconds": 16.637,
+    "http": 200,
+    "selected": 31059,
+    "oversize": 13461,
+    "early": 13461,
+    "completed": 31059,
+    "errors": 0,
+    "delayed": 127
+  },
+  "radio": {
+    "localbudget": {
+      "batches": [
+        {"kib":64,"n":2,"sent":192,"target":192,"observed":192,"tx_ms":194.297,"span_ms":215.764,"observed_MB_s":2.56,"ht40_mcs7_long_gi":195,"retry_bit":6},
+        {"kib":192,"n":2,"sent":192,"target":192,"observed":192,"tx_ms":150.358,"span_ms":189.151,"observed_MB_s":2.92,"ht40_mcs7_long_gi":195,"retry_bit":3},
+        {"kib":192,"n":2,"sent":192,"target":192,"observed":192,"tx_ms":122.81,"span_ms":148.534,"observed_MB_s":3.719,"ht40_mcs7_long_gi":194,"retry_bit":2},
+        {"kib":64,"n":2,"sent":192,"target":192,"observed":192,"tx_ms":150.93,"span_ms":182.097,"observed_MB_s":3.033,"ht40_mcs7_long_gi":193,"retry_bit":5},
+        {"kib":192,"n":2,"sent":192,"target":192,"observed":192,"tx_ms":124.122,"span_ms":157.864,"observed_MB_s":3.499,"ht40_mcs7_long_gi":196,"retry_bit":10},
+        {"kib":64,"n":2,"sent":192,"target":192,"observed":192,"tx_ms":135.839,"span_ms":148.367,"observed_MB_s":3.723,"ht40_mcs7_long_gi":195,"retry_bit":6},
+        {"kib":64,"n":2,"sent":192,"target":192,"observed":192,"tx_ms":130.818,"span_ms":154.299,"observed_MB_s":3.58,"ht40_mcs7_long_gi":198,"retry_bit":7},
+        {"kib":192,"n":2,"sent":192,"target":192,"observed":192,"tx_ms":125.324,"span_ms":154.017,"observed_MB_s":3.586,"ht40_mcs7_long_gi":196,"retry_bit":5},
+        {"kib":64,"n":2,"sent":192,"target":192,"observed":192,"tx_ms":122.529,"span_ms":138.948,"observed_MB_s":3.975,"ht40_mcs7_long_gi":195,"retry_bit":4},
+        {"kib":192,"n":2,"sent":192,"target":192,"observed":192,"tx_ms":100.957,"span_ms":127.189,"observed_MB_s":4.343,"ht40_mcs7_long_gi":198,"retry_bit":8},
+        {"kib":192,"n":2,"sent":192,"target":192,"observed":192,"tx_ms":109.077,"span_ms":135.911,"observed_MB_s":4.064,"ht40_mcs7_long_gi":197,"retry_bit":7},
+        {"kib":64,"n":2,"sent":192,"target":192,"observed":192,"tx_ms":141.545,"span_ms":166.811,"observed_MB_s":3.311,"ht40_mcs7_long_gi":201,"retry_bit":10},
+        {"kib":192,"n":2,"sent":192,"target":192,"observed":192,"tx_ms":126.177,"span_ms":154.859,"observed_MB_s":3.567,"ht40_mcs7_long_gi":194,"retry_bit":2},
+        {"kib":64,"n":2,"sent":192,"target":192,"observed":192,"tx_ms":134.388,"span_ms":157.144,"observed_MB_s":3.515,"ht40_mcs7_long_gi":196,"retry_bit":7},
+        {"kib":64,"n":2,"sent":192,"target":192,"observed":192,"tx_ms":201.004,"span_ms":216.467,"observed_MB_s":2.552,"ht40_mcs7_long_gi":194,"retry_bit":3},
+        {"kib":192,"n":2,"sent":192,"target":192,"observed":192,"tx_ms":111.668,"span_ms":130.095,"observed_MB_s":4.246,"ht40_mcs7_long_gi":198,"retry_bit":8}
+      ],
+      "counters_after": "selected=3072 oversize=3072 early=3072 completed=3072 errors=0 delayed=463 owned=3072",
+      "socket_timeouts": [],
+      "observer": "['3135 packets captured', '3135 packets received by filter', '0 packets dropped by kernel']"
+    },
+    "mix1": {
+      "batches": [
+        {"mode":"old","sent":43,"target":160,"observed":43,"tx_ms":990.249,"span_ms":540.134,"observed_MB_s":0.158,"ht40_mcs7_long_gi":43,"retry_bit":1},
+        {"mode":"ack","sent":160,"target":160,"observed":160,"tx_ms":88.313,"span_ms":117.212,"observed_MB_s":2.702,"ht40_mcs7_long_gi":160,"retry_bit":0},
+        {"mode":"split","sent":160,"target":160,"observed":160,"tx_ms":125.969,"span_ms":145.827,"observed_MB_s":2.172,"ht40_mcs7_long_gi":167,"retry_bit":9},
+        {"mode":"split","sent":160,"target":160,"observed":160,"tx_ms":101.787,"span_ms":130.231,"observed_MB_s":2.432,"ht40_mcs7_long_gi":166,"retry_bit":10},
+        {"mode":"ack","sent":160,"target":160,"observed":160,"tx_ms":103.316,"span_ms":124.153,"observed_MB_s":2.551,"ht40_mcs7_long_gi":166,"retry_bit":7},
+        {"mode":"old","sent":19,"target":160,"observed":19,"tx_ms":600.798,"span_ms":151.038,"observed_MB_s":0.239,"ht40_mcs7_long_gi":20,"retry_bit":1},
+        {"mode":"old","sent":1,"target":160,"observed":1,"tx_ms":450.119,"span_ms":null,"observed_MB_s":null,"ht40_mcs7_long_gi":1,"retry_bit":0},
+        {"mode":"ack","sent":160,"target":160,"observed":160,"tx_ms":262.312,"span_ms":331.633,"observed_MB_s":0.955,"ht40_mcs7_long_gi":163,"retry_bit":17},
+        {"mode":"split","sent":160,"target":160,"observed":160,"tx_ms":85.371,"span_ms":101.825,"observed_MB_s":3.11,"ht40_mcs7_long_gi":162,"retry_bit":2},
+        {"mode":"split","sent":160,"target":160,"observed":160,"tx_ms":126.822,"span_ms":150.945,"observed_MB_s":2.098,"ht40_mcs7_long_gi":164,"retry_bit":7},
+        {"mode":"ack","sent":160,"target":160,"observed":160,"tx_ms":86.892,"span_ms":124.415,"observed_MB_s":2.545,"ht40_mcs7_long_gi":161,"retry_bit":2},
+        {"mode":"old","sent":45,"target":160,"observed":45,"tx_ms":759.085,"span_ms":309.138,"observed_MB_s":0.29,"ht40_mcs7_long_gi":46,"retry_bit":1},
+        {"mode":"old","sent":21,"target":160,"observed":21,"tx_ms":479.832,"span_ms":30.851,"observed_MB_s":1.312,"ht40_mcs7_long_gi":22,"retry_bit":1},
+        {"mode":"ack","sent":160,"target":160,"observed":160,"tx_ms":132.44,"span_ms":160.128,"observed_MB_s":1.978,"ht40_mcs7_long_gi":161,"retry_bit":1},
+        {"mode":"split","sent":160,"target":160,"observed":160,"tx_ms":150.537,"span_ms":174.957,"observed_MB_s":1.81,"ht40_mcs7_long_gi":165,"retry_bit":8},
+        {"mode":"split","sent":160,"target":160,"observed":160,"tx_ms":154.132,"span_ms":169.152,"observed_MB_s":1.872,"ht40_mcs7_long_gi":162,"retry_bit":3},
+        {"mode":"ack","sent":160,"target":160,"observed":160,"tx_ms":117.242,"span_ms":129.837,"observed_MB_s":2.439,"ht40_mcs7_long_gi":161,"retry_bit":2},
+        {"mode":"old","sent":160,"target":160,"observed":160,"tx_ms":89.613,"span_ms":107.334,"observed_MB_s":2.95,"ht40_mcs7_long_gi":165,"retry_bit":7}
+      ],
+      "counters_after": "selected=5281 oversize=4038 early=4998 completed=5281 errors=0 delayed=619 owned=5281",
+      "socket_timeouts": [
+        "timeout 0 43",
+        "timeout 5 19",
+        "timeout 6 1",
+        "timeout 11 45",
+        "timeout 12 21"
+      ],
+      "observer": "['2256 packets captured', '2257 packets received by filter', '0 packets dropped by kernel']"
+    },
+    "mix2": {
+      "batches": [
+        {"mode":"split","sent":160,"target":160,"observed":160,"tx_ms":145.197,"span_ms":166.339,"observed_MB_s":1.904,"ht40_mcs7_long_gi":163,"retry_bit":4},
+        {"mode":"ack","sent":160,"target":160,"observed":160,"tx_ms":126.233,"span_ms":161.809,"observed_MB_s":1.957,"ht40_mcs7_long_gi":163,"retry_bit":5},
+        {"mode":"old","sent":41,"target":160,"observed":41,"tx_ms":486.22,"span_ms":41.714,"observed_MB_s":1.941,"ht40_mcs7_long_gi":43,"retry_bit":3},
+        {"mode":"old","sent":160,"target":160,"observed":160,"tx_ms":76.289,"span_ms":89.986,"observed_MB_s":3.519,"ht40_mcs7_long_gi":163,"retry_bit":12},
+        {"mode":"ack","sent":160,"target":160,"observed":160,"tx_ms":102.841,"span_ms":141.247,"observed_MB_s":2.242,"ht40_mcs7_long_gi":162,"retry_bit":3},
+        {"mode":"split","sent":160,"target":160,"observed":160,"tx_ms":139.036,"span_ms":164.921,"observed_MB_s":1.92,"ht40_mcs7_long_gi":164,"retry_bit":6},
+        {"mode":"ack","sent":160,"target":160,"observed":160,"tx_ms":88.642,"span_ms":119.798,"observed_MB_s":2.643,"ht40_mcs7_long_gi":161,"retry_bit":2},
+        {"mode":"old","sent":48,"target":160,"observed":48,"tx_ms":495.194,"span_ms":45.444,"observed_MB_s":2.068,"ht40_mcs7_long_gi":48,"retry_bit":0},
+        {"mode":"split","sent":160,"target":160,"observed":160,"tx_ms":84.741,"span_ms":115.67,"observed_MB_s":2.738,"ht40_mcs7_long_gi":161,"retry_bit":2},
+        {"mode":"split","sent":160,"target":160,"observed":160,"tx_ms":96.875,"span_ms":118.183,"observed_MB_s":2.68,"ht40_mcs7_long_gi":165,"retry_bit":6},
+        {"mode":"old","sent":82,"target":160,"observed":82,"tx_ms":1212.934,"span_ms":1213.133,"observed_MB_s":0.133,"ht40_mcs7_long_gi":85,"retry_bit":3},
+        {"mode":"ack","sent":160,"target":160,"observed":160,"tx_ms":81.24,"span_ms":105.861,"observed_MB_s":2.991,"ht40_mcs7_long_gi":162,"retry_bit":4},
+        {"mode":"old","sent":47,"target":160,"observed":47,"tx_ms":478.144,"span_ms":24.875,"observed_MB_s":3.778,"ht40_mcs7_long_gi":48,"retry_bit":1},
+        {"mode":"split","sent":160,"target":160,"observed":160,"tx_ms":122.598,"span_ms":149.855,"observed_MB_s":2.113,"ht40_mcs7_long_gi":164,"retry_bit":7},
+        {"mode":"ack","sent":160,"target":160,"observed":160,"tx_ms":76.703,"span_ms":96.56,"observed_MB_s":3.28,"ht40_mcs7_long_gi":166,"retry_bit":6},
+        {"mode":"ack","sent":160,"target":160,"observed":160,"tx_ms":99.205,"span_ms":131.531,"observed_MB_s":2.408,"ht40_mcs7_long_gi":166,"retry_bit":9},
+        {"mode":"split","sent":160,"target":160,"observed":160,"tx_ms":125.373,"span_ms":141.25,"observed_MB_s":2.242,"ht40_mcs7_long_gi":162,"retry_bit":4},
+        {"mode":"old","sent":112,"target":160,"observed":112,"tx_ms":678.146,"span_ms":227.922,"observed_MB_s":0.971,"ht40_mcs7_long_gi":117,"retry_bit":8}
+      ],
+      "counters_after": "selected=7691 oversize=5093 early=7013 completed=7691 errors=0 delayed=693 owned=7691",
+      "socket_timeouts": [
+        "timeout 2 41",
+        "timeout 7 48",
+        "timeout 12 47",
+        "timeout 17 112"
+      ],
+      "observer": "['2463 packets captured', '2463 packets received by filter', '0 packets dropped by kernel']"
+    },
+    "depth": {
+      "batches": [
+        {"kib":64,"sent":160,"target":160,"observed":160,"tx_ms":177.23,"span_ms":238.572,"observed_MB_s":1.327,"ht40_mcs7_long_gi":162,"retry_bit":4},
+        {"kib":128,"sent":160,"target":160,"observed":160,"tx_ms":94.485,"span_ms":133.577,"observed_MB_s":2.371,"ht40_mcs7_long_gi":163,"retry_bit":5},
+        {"kib":192,"sent":160,"target":160,"observed":160,"tx_ms":74.298,"span_ms":132.332,"observed_MB_s":2.393,"ht40_mcs7_long_gi":163,"retry_bit":4},
+        {"kib":192,"sent":160,"target":160,"observed":160,"tx_ms":50.472,"span_ms":114.448,"observed_MB_s":2.767,"ht40_mcs7_long_gi":166,"retry_bit":9},
+        {"kib":128,"sent":160,"target":160,"observed":160,"tx_ms":80.363,"span_ms":122.297,"observed_MB_s":2.589,"ht40_mcs7_long_gi":167,"retry_bit":14},
+        {"kib":64,"sent":160,"target":160,"observed":160,"tx_ms":114.38,"span_ms":138.432,"observed_MB_s":2.288,"ht40_mcs7_long_gi":168,"retry_bit":9},
+        {"kib":128,"sent":160,"target":160,"observed":160,"tx_ms":59.293,"span_ms":105.766,"observed_MB_s":2.994,"ht40_mcs7_long_gi":165,"retry_bit":5},
+        {"kib":192,"sent":160,"target":160,"observed":160,"tx_ms":45.793,"span_ms":102.653,"observed_MB_s":3.085,"ht40_mcs7_long_gi":165,"retry_bit":7},
+        {"kib":64,"sent":160,"target":160,"observed":160,"tx_ms":105.253,"span_ms":124.226,"observed_MB_s":2.549,"ht40_mcs7_long_gi":162,"retry_bit":4},
+        {"kib":64,"sent":160,"target":160,"observed":160,"tx_ms":114.763,"span_ms":133.47,"observed_MB_s":2.373,"ht40_mcs7_long_gi":165,"retry_bit":6},
+        {"kib":192,"sent":160,"target":160,"observed":160,"tx_ms":47.978,"span_ms":104.786,"observed_MB_s":3.022,"ht40_mcs7_long_gi":163,"retry_bit":6},
+        {"kib":128,"sent":160,"target":160,"observed":160,"tx_ms":71.173,"span_ms":105.16,"observed_MB_s":3.011,"ht40_mcs7_long_gi":160,"retry_bit":1},
+        {"kib":192,"sent":160,"target":160,"observed":160,"tx_ms":42.266,"span_ms":102.472,"observed_MB_s":3.09,"ht40_mcs7_long_gi":164,"retry_bit":4},
+        {"kib":64,"sent":160,"target":160,"observed":160,"tx_ms":87.332,"span_ms":109.91,"observed_MB_s":2.881,"ht40_mcs7_long_gi":166,"retry_bit":7},
+        {"kib":128,"sent":160,"target":160,"observed":160,"tx_ms":71.395,"span_ms":132.449,"observed_MB_s":2.391,"ht40_mcs7_long_gi":163,"retry_bit":5},
+        {"kib":128,"sent":160,"target":160,"observed":160,"tx_ms":93.606,"span_ms":130.11,"observed_MB_s":2.434,"ht40_mcs7_long_gi":163,"retry_bit":5},
+        {"kib":64,"sent":160,"target":160,"observed":160,"tx_ms":94.766,"span_ms":113.251,"observed_MB_s":2.796,"ht40_mcs7_long_gi":161,"retry_bit":4},
+        {"kib":192,"sent":160,"target":160,"observed":160,"tx_ms":58.2,"span_ms":96.123,"observed_MB_s":3.294,"ht40_mcs7_long_gi":163,"retry_bit":6}
+      ],
+      "counters_after": "selected=10571 oversize=6353 early=9713 completed=10571 errors=0 delayed=2241 owned=10571",
+      "socket_timeouts": [],
+      "observer": "['2949 packets captured', '2949 packets received by filter', '0 packets dropped by kernel']"
+    }
+  }
+}

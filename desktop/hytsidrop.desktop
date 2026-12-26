@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Hytsidrop
+Comment=Enviar y recibir archivos por AirDrop
+Keywords=AirDrop;Hytsidrop;iPhone;Apple;archivos;
+Exec=hytsidrop
+Icon=hytsidrop
+Terminal=false
+Categories=Network;FileTransfer;
+StartupNotify=false
