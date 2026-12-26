@@ -152,9 +152,12 @@ def discover(endpoint):
 
 
 @contextmanager
-def advertising():
+def advertising(*, ba_registration=False):
+    command = [sys.executable, str(Path(__file__).with_name("wake.py"))]
+    if ba_registration:
+        command.append("--ba-registration")
     wake = subprocess.Popen(
-        [sys.executable, str(Path(__file__).with_name("wake.py"))],
+        command,
         stdout=subprocess.PIPE,
     )
     try:
@@ -167,7 +170,7 @@ def advertising():
                 status.removeprefix("error ")
                 or "No se pudo anunciar AirDrop por Bluetooth."
             )
-        yield
+        yield wake
     finally:
         wake.stdout.close()
         wake.terminate()
@@ -179,7 +182,12 @@ def advertising():
 
 
 def find():
-    with advertising(), concurrent.futures.ThreadPoolExecutor(6) as pool:
+    with advertising():
+        return find_while_advertising()
+
+
+def find_while_advertising():
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
         for _ in range(3):
             endpoints = browse()
             try:
@@ -404,9 +412,12 @@ def adaptive_upload(sock, started, baseline):
             marks = iter((0.5, 1, 2, 5))
             mark = next(marks)
             previous, last_elapsed = None, 0
+            first_progress = True
             try:
                 while True:
                     delay = max(0, started + mark - time.monotonic())
+                    if first_progress and mark <= 2:
+                        delay = min(delay, 0.025)
                     if policy is not None:
                         delay = min(delay, 0.05 if policy.startup else 0.1)
                     if stop.wait(delay):
@@ -415,6 +426,11 @@ def adaptive_upload(sock, started, baseline):
                     acked, pending, window = sample[:3]
                     now = time.monotonic()
                     elapsed = now - started
+                    if first_progress and acked > baseline:
+                        first_progress = False
+                        print(f"AirDrop /Upload first-progress: elapsed={elapsed:.3f}s"
+                              f" tcp_acked={acked - baseline} unacked_segs={sample.unacked}"
+                              f" retrans_bytes={sample.retrans_bytes}", file=sys.stderr, flush=True)
                     if elapsed >= mark:
                         phase = "startup" if mark <= 5 else "steady"
                         last_acked = baseline if previous is None else previous.acked

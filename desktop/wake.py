@@ -2,6 +2,7 @@
 
 import os
 import signal
+import sys
 from pathlib import Path
 
 import dbus
@@ -13,6 +14,7 @@ ADV = "org.bluez.LEAdvertisement1"
 ADAPTER = "org.bluez.Adapter1"
 MANAGER = "org.bluez.LEAdvertisingManager1"
 PATH = "/org/hytsidrop/discovery"
+LIFETIME = 165 if sys.argv[1:] == ["--ba-registration"] else 45
 
 
 class Wake(dbus.service.Object):
@@ -35,7 +37,7 @@ class Wake(dbus.service.Object):
             "ManufacturerData": dbus.Dictionary(
                 {dbus.UInt16(76): dbus.ByteArray(self.payload)}, signature="qv"
             ),
-            "Timeout": dbus.UInt16(60),
+            "Timeout": dbus.UInt16(LIFETIME + 15),
         }
 
     @dbus.service.method(ADV)
@@ -73,7 +75,7 @@ def main():
         loop.quit()
 
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, loop.quit)
-    GLib.timeout_add_seconds(45, loop.quit)
+    GLib.timeout_add_seconds(LIFETIME, loop.quit)
     try:
         manager.RegisterAdvertisement(
             PATH,

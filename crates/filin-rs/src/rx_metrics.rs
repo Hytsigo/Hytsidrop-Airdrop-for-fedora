@@ -222,6 +222,9 @@ impl RetryHistogram {
 /// Cumulative for the radio runtime, even after the oldest windows expire.
 #[derive(Clone, Default, Serialize)]
 pub(crate) struct BaQosCounters {
+    pub(crate) short_payloads: u64,
+    pub(crate) batch_calls: u64,
+    pub(crate) batch_accepted: [u64; 11],
     pub(crate) prepared: u64,
     pub(crate) prepared_bytes: u64,
     pub(crate) socket_accepted: u64,

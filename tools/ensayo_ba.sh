@@ -27,6 +27,8 @@ readonly rtw_diag_param=/sys/module/rtw88_core/parameters/awdl_ba_report_diag
 readonly rtw_sgi_helper=ieee80211_awdl_ba_sgi40
 readonly rtw_ba_helper=ieee80211_awdl_ba_txq_operational
 readonly refill_var=HYTSIDROP_TX_BA_REFILL
+readonly batch_var=HYTSIDROP_TX_BA_BATCH10
+readonly start_var=HYTSIDROP_TX_BA_START
 readonly window_var=HYTSIDROP_TX_BA_WINDOW
 readonly pollout_var=HYTSIDROP_TX_POLLOUT_QOS_EXPERIMENT
 
@@ -72,7 +74,7 @@ stock_pollout_env_ok() {
     local pid environment
     pid=$(filin_pid) && environment=$(tr '\0' '\n' < "/proc/$pid/environ") &&
         pollout_env_ok 0 "$environment" && flag_env_ok 0 "$environment" "$window_var" &&
-        flag_env_ok 0 "$environment" "$refill_var"
+        flag_env_ok 0 "$environment" "$refill_var" && flag_env_ok 0 "$environment" "$batch_var"
 }
 
 render_override() {
@@ -81,6 +83,8 @@ render_override() {
         printf 'ExecStart=\nExecStart=/usr/local/libexec/hytsidrop/start-radio usb\nExecStartPost=\nExecStopPost=\n'
     fi
     if (( ${4:-0} )); then printf 'Environment=%s=1\n' "$refill_var"; fi
+    if (( ${5:-0} )); then printf 'Environment=%s=1\n' "$batch_var"; fi
+    if (( ${6:-0} )); then printf 'Environment=%s=1\n' "$start_var"; fi
     if (( ${2:-0} )); then printf 'Environment=%s=1\n' "$window_var"; fi
     if (( $1 )); then printf 'Environment=%s=1\n' "$pollout_var"; fi
 }
@@ -475,20 +479,24 @@ if report.get("alta") is not True:
     [[ $(< "$params/ibss_tx_ba") == "$phy/awdlibss0/$peer/3/00:25:00:ff:94:73" ]] || die 'Vinculación incorrecta'
     iw dev awdlibss0 station get "$peer" >/dev/null || die 'La estación no se ve en awdlibss0'
     if ((ht40)); then usb_ht40_ok || die 'La USB dejó de estar en 149/HT40+ antes del alta'; fi
-    python3 -I "$state/par_ensayo_ba.py" servir-alta "$INVOCATION_ID" "$uid" "$state/seleccion.json"
+    local -a video_args=()
+    if [[ -n ${4:-} ]]; then video_args=(--video-sha256 "$4"); fi
+    if (( ${5:-0} )); then video_args=(--manual); fi
+    python3 -I "$state/par_ensayo_ba.py" servir-alta "$INVOCATION_ID" "$uid" "$state/seleccion.json" "${video_args[@]}"
 }
 
 main() {
     local mode=${1:-check} script repo ko binary uuid path pid file environment args uid pin
     local sgi_mode="" expected_sgi=N from_fast=0 label_conf=$previous label_bin=$previous_filin
-    local ba_refill=0 ba_window=0 release_mode="" expected_release=N rtw_probe=0 pollout_qos=0 ht40_mcs7=0 rtw_dir rtw_base expect_ht40=N m
+    local ba_batch=0 ba_refill=0 ba_window=0 release_mode="" expected_release=N rtw_probe=0 pollout_qos=0 ht40_mcs7=0 rtw_dir rtw_base expect_ht40=N m
     if [[ $mode == restore-auto ]]; then
         [[ -n ${INVOCATION_ID:-} && -f $state/invocation && $(< "$state/invocation") == "$INVOCATION_ID" ]] || return 0
         restore
         return
     fi
     if [[ $mode == restore ]]; then restore; return; fi
-    [[ $mode == check || $mode == run ]] || die 'Uso: ensayo_ba.sh {check | run UID PIN_SHA256} [--from-fast] [--rtw88-probe [--pollout-qos | --ht40-mcs7 [(--usb-control | --usb-release) [--sgi-control | --sgi40]] [--ba-window] [--ba-refill]]] | restore'
+    [[ $mode == check || $mode == run ]] || die 'Uso: ensayo_ba.sh {check | run UID PIN_SHA256} [--from-fast] [--rtw88-probe [--pollout-qos | --ht40-mcs7 [(--usb-control | --usb-release) [--sgi-control | --sgi40]] [--ba-window] [--ba-refill] [--ba-batch10]]] | restore'
+    local video_sha='' manual=0 ba_start=0
     if (( $# )); then shift; fi
     if [[ $mode == run ]]; then
         uid=${1:-} pin=${2:-}
@@ -502,6 +510,12 @@ main() {
             --rtw88-probe) (( ! rtw_probe )) || die 'Opción repetida: --rtw88-probe'; rtw_probe=1 ;;
             --pollout-qos) (( ! pollout_qos )) || die 'Opción repetida: --pollout-qos'; pollout_qos=1 ;;
             --ba-refill) (( ! ba_refill )) || die 'Opción repetida: --ba-refill'; ba_refill=1 ;;
+            --ba-batch10) (( ! ba_batch )) || die 'Opción repetida: --ba-batch10'; ba_batch=1 ;;
+            --ba-start) (( ! ba_start )) || die 'Opción repetida: --ba-start'; ba_start=1 ;;
+            --manual) (( ! manual )) || die 'Opción repetida: --manual'; manual=1 ;;
+            --video-sha256=*)
+                [[ -z $video_sha && ${1#*=} =~ ^[0-9a-f]{64}$ ]] || die 'SHA-256 de vídeo inválido o repetido'
+                video_sha=${1#*=} ;;
             --ba-window) (( ! ba_window )) || die 'Opción repetida: --ba-window'; ba_window=1 ;;
             --sgi40|--sgi-control)
                 [[ -z $sgi_mode ]] || die 'Selecciona un único modo SGI'
@@ -521,6 +535,9 @@ main() {
     [[ -z $release_mode || $ht40_mcs7 == 1 ]] || die 'La variante USB requiere --ht40-mcs7'
     [[ -z $sgi_mode || -n $release_mode ]] || die 'SGI requiere --usb-control o --usb-release'
     [[ $ba_refill == 0 || $release_mode == release ]] || die '--ba-refill requiere --usb-release'
+    [[ $ba_batch == 0 || $release_mode == release ]] || die '--ba-batch10 requiere --usb-release'
+    (( ! ba_start || ba_batch )) || die '--ba-start requiere --ba-batch10'
+    [[ $manual == 0 || -z $video_sha ]] || die '--manual no usa --video-sha256'
     [[ $from_fast == 0 || -n $release_mode ]] || die '--from-fast requiere --usb-control o --usb-release'
     script=$(realpath -e -- "$0")
     repo=$(dirname -- "$(dirname -- "$script")")
@@ -545,6 +562,12 @@ main() {
         strings "$binary" | grep -F "$window_var" >/dev/null || die 'filin sin soporte para --ba-window'
     fi
     environment=$(prop "$usb" Environment) || die 'No se pudo leer el entorno base de USB'
+    [[ $environment != *"$start_var="* ]] || die "$start_var ya está en USB"
+    if ((ba_start)); then grep -aFq "$start_var" "$binary" || die 'filin sin arranque BA'; fi
+    if ((ba_batch)); then
+        grep -aFq "$batch_var" "$binary" || die 'filin sin lotes BA'
+    fi
+    [[ $environment != *"$batch_var="* ]] || die "$batch_var ya está en USB"
     if ((ba_refill)); then
         grep -aFq "$refill_var" "$binary" || die 'filin sin temporizador BA'
     fi
@@ -601,7 +624,7 @@ main() {
         install -m 0600 -- "$repo/tools/$file" "$state/$file"
     done
     printf '%s\n' "$uuid" > "$state/profile"
-    render_override "$pollout_qos" "$ba_window" "$from_fast" "$ba_refill" > "$state/override.conf"
+    render_override "$pollout_qos" "$ba_window" "$from_fast" "$ba_refill" "$ba_batch" "$ba_start" > "$state/override.conf"
     if [[ $(getenforce) != Disabled ]]; then
         chcon --reference="$(modinfo -n mac80211)" -- "$state/mac80211.ko"
         chcon --reference="$label_bin" -- "$state/filin"
@@ -670,6 +693,8 @@ main() {
         ! grep -E '^--tx-retransmits([=]|$)' <<< "$args" >/dev/null &&
         grep -Fx -- '-F' <<< "$args" >/dev/null || die 'El binario o el perfil de filin no coincide con el ensayo'
     flag_env_ok "$ba_refill" "$environment" "$refill_var" || die 'Temporizador BA inesperado'
+    flag_env_ok "$ba_batch" "$environment" "$batch_var" || die 'Configuración de lotes BA inesperada'
+    flag_env_ok "$ba_start" "$environment" "$start_var" || die 'Configuración de arranque BA inesperada'
     if ((ba_refill)); then log "BA filin: $refill_var=1 verificado"; fi
     flag_env_ok "$ba_window" "$environment" "$window_var" || die "El valor de $window_var difiere del solicitado"
     if ((ba_window)); then log "BA filin: $window_var=1 verificado"; fi
@@ -682,7 +707,7 @@ main() {
         snapshot_rtw_probe
     fi
     start_ba_trace "${path##*/}"
-    register_live "$uid" "$pin" "$ht40_mcs7"
+    register_live "$uid" "$pin" "$ht40_mcs7" "$video_sha" "$manual"
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

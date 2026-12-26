@@ -48,6 +48,12 @@ Los tres controles pasaron en Fedora 43. Para una medición física, el [procedi
 
 El perfil temporal borra los comandos de inicio y parada de la USB rápida en la unidad de prueba. Al volver, se retiran el montaje y la pila BA, se comprueba la unidad de referencia y se aparta el directorio de ensayo en `/run/hytsidrop-ba-restore-fast` para que el cargador pueda iniciar la USB rápida. Se conservan ahí los datos de recuperación hasta verificar huellas, parámetros, enlace, monitor, selector, perfil de pares y ruta. Si la última fase falla, `sudo bash tools/ensayo_ba.sh restore` la reintenta. Se probó esta fase con dobles de prueba y se ensayaron fallos parciales de carga. La recuperación real desde BA con el perfil nuevo sigue pendiente.
 
+### Lotes de hasta diez tramas QoS
+
+Comparar `sudo bash tools/ensayo_ba.sh check --from-fast --rtw88-probe --ht40-mcs7 --usb-release` con el mismo comando más `--ba-batch10`. Para la medición seguir el procedimiento físico anterior con los mismos argumentos en `run`. La variante usa `sendmmsg` sin esperar a llenar el lote, solo para segmentos TCP grandes consecutivos del mismo flujo. Si el socket admite un prefijo, el resto sigue en orden. El límite de 32 tramas por vuelta se mantiene.
+
+En `ba_qos_total`, `batch_calls` cuenta llamadas de varias tramas y `batch_accepted[k]` las que admitieron k datagramas (0 vuelve a la vía individual). La aceptación por Linux no indica cuántos MPDU agrupó la radio. Para comprobarlo se necesita observar agregados y Block Ack del TID 3 por aire. Comparar también el tiempo hasta HTTP 200 y las retransmisiones con la misma muestra.
+
 ### Reposición de la cola QoS
 
 Con `--usb-release --ba-refill`, filin limita la espera de poll a 1 ms en los primeros 2 ms de saturación y a 2 ms hasta los 10 ms. Después retoma el plazo normal. Solo se activa ante EAGAIN del par vinculado en la ruta QoS. No despierta la cola por falta de disponibilidad AWDL ni solicita POLLOUT adicional. El nuevo intento vuelve a comprobar la disponibilidad. El algoritmo no cambia el tamaño BA negociado, la secuencia ni la política de ACK.

@@ -163,6 +163,9 @@ def verify(address, port, pin, identity, expected_mac=None):
         raise ValueError("vecino unicast ausente o cambiado para esa IPv6 en awdl0")
     try:
         observed_pin = tls_fingerprint(address, port, links[IFACE]["index"])
+    except ConnectionRefusedError:
+        # El alta puede repetir la verificación completa dentro de la captura.
+        raise
     except OSError as exc:
         raise ValueError(f"conexión TCP/TLS con el par en {IFACE}: {exc}") from exc
     if observed_pin != pin:
@@ -259,19 +262,21 @@ def revalidate(selection):
            selection["identity"], selection["mac"])
 
 
-def alta_request(pin, retry):
-    return f"{'reintentar' if retry else 'enviar'} {pin} {SAMPLE_PIN}".encode("ascii")
+def alta_request(pin, retry, sample_pin=None):
+    digest = SAMPLE_PIN if sample_pin is None else pin_format(sample_pin)
+    return f"{'reintentar' if retry else 'enviar'} {pin} {digest}".encode("ascii")
 
 
-def serve_alta(invocation, uid, selection):
+def serve_alta(invocation, uid, selection, sample_pin=None, manual=False):
     pin = pin_format(selection["pin"])
     ep = endpoint(selection["address"], selection["port"])
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server:
         server.bind(mailbox(invocation, alta=True))
         server.listen(4)
-        deadline = time.monotonic() + ALTA_WINDOW
+        deadline = time.monotonic() + (360 if manual else ALTA_WINDOW)
         grant = json.dumps((*ep, deadline)).encode("ascii")
-        print("ALTA OK: estación IBSS registrada. Ya puedes ejecutar enviar.", flush=True)
+        print("ALTA OK: prueba manual de ida y vuelta durante 6 minutos." if manual else
+              "ALTA OK: estación IBSS registrada. Ya puedes ejecutar enviar.", flush=True)
         retry = False
         while (remaining := deadline - time.monotonic()) > 0:
             server.settimeout(remaining)
@@ -284,8 +289,12 @@ def serve_alta(invocation, uid, selection):
                     continue
                 try:
                     conn.settimeout(min(1, remaining))
-                    request = alta_request(pin, retry)
-                    if conn.recv(len(request) + 1) != request:
+                    request = alta_request(pin, retry, sample_pin)
+                    message = conn.recv(len(request) + 1)
+                    if message == b"estado":
+                        conn.sendall(b"MANUAL" if manual else b"ALTA")
+                        continue
+                    if manual or message != request:
                         continue
                 except OSError:
                     continue
@@ -335,7 +344,7 @@ def serve_alta(invocation, uid, selection):
 
 
 @contextmanager
-def alta_endpoint(pin, retry):
+def alta_endpoint(pin, retry, sample_pin=None):
     invocation = current_invocation()
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:
         conn.settimeout(3)
@@ -345,7 +354,7 @@ def alta_endpoint(pin, retry):
             raise ValueError("no hay ALTA OK en la invocación actual") from exc
         if uid_of(conn) != 0:
             raise ValueError("el buzón de alta no pertenece a root")
-        conn.sendall(alta_request(pin, retry))
+        conn.sendall(alta_request(pin, retry, sample_pin))
         if retry:
             conn.settimeout(15)  # Revalidación del par por el servicio.
         packet = conn.recv(257)
@@ -361,21 +370,33 @@ def alta_endpoint(pin, retry):
 
 
 def sample_bytes():
-    fd = os.open(SAMPLE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    return checked_bytes(SAMPLE, SAMPLE_SIZE, SAMPLE_PIN)
+
+
+def checked_bytes(path, size, digest):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as file:
         info = os.fstat(file.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size != SAMPLE_SIZE:
-            raise ValueError("la muestra no es el archivo regular de 32 MiB esperado")
-        data = file.read(SAMPLE_SIZE + 1)
-    if len(data) != SAMPLE_SIZE or fingerprint(data) != SAMPLE_PIN:
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            raise ValueError("la muestra no es el archivo regular del tamaño esperado")
+        data = file.read(size + 1)
+    if len(data) != size or fingerprint(data) != digest:
         raise ValueError("el SHA-256 de la muestra no coincide")
     return data
 
 
-def send_sample(pin, retry=False):
+def send_sample(pin, retry=False, video=None):
     require_local_user()
-    data = sample_bytes()
-    with alta_endpoint(pin, retry) as (conn, (address, port), invocation, deadline):
+    if video is None:
+        path, data = SAMPLE, sample_bytes()
+        grant = alta_endpoint(pin, retry)
+    else:
+        path, digest = Path(video[0]), pin_format(video[1])
+        if path.suffix.lower() != '.mp4':
+            raise ValueError('se requiere el MP4 del ensayo')
+        data = checked_bytes(path, 61_227_027, digest)
+        grant = alta_endpoint(pin, retry, digest)
+    with grant as (conn, (address, port), invocation, deadline):
         sender = desktop_send()
 
         def before_ask():
@@ -383,7 +404,7 @@ def send_sample(pin, retry=False):
                 raise ValueError("el alta venció o cambió de invocación antes de /Ask")
 
         try:
-            sender.send(((f"{address}%{IFACE}", port), None, ""), SAMPLE, "Hytsidrop",
+            sender.send(((f"{address}%{IFACE}", port), None, ""), path, "Hytsidrop",
                         expected_pin=pin, payload=data, before_ask=before_ask)
         except sender.AskResponseTimeout as exc:
             if not retry and time.monotonic() < deadline:
@@ -399,9 +420,7 @@ def send_sample(pin, retry=False):
             raise
 
 
-def submit(pin):
-    address = mailbox(current_invocation())
-    ep, _ = discovered(local_find(), pin=pin)
+def submit_endpoint(address, ep):
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:
         conn.settimeout(15)
         conn.connect(address)
@@ -412,13 +431,68 @@ def submit(pin):
             raise ValueError("par todavía no confirmado; vuelve a ejecutar verificar dentro de la ventana")
 
 
+def wait_registration(invocation, wake, ep, pin):
+    address = mailbox(invocation, alta=True)
+    deadline = time.monotonic() + 100  # captura de 90 s más arranque y cierre
+    # La captura empieza después de la selección, cuando ya terminó el tráfico TLS.
+    index = socket.if_nametoindex(IFACE)
+    next_probe = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        if wake.poll() is not None:
+            raise RuntimeError("el anuncio Bluetooth terminó antes del alta")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:
+            conn.settimeout(2)
+            try:
+                conn.connect(address)
+            except ConnectionRefusedError:
+                if current_invocation() != invocation:
+                    raise RuntimeError("el ensayo terminó durante el alta") from None
+                if time.monotonic() >= next_probe and deadline - time.monotonic() > 12:
+                    next_probe = time.monotonic() + 10
+                    if socket.if_nametoindex(IFACE) != index:
+                        raise RuntimeError("cambió awdl0 durante el alta")
+                    try:
+                        observed = tls_fingerprint(*ep, index)
+                    except (ConnectionRefusedError, TimeoutError) as exc:
+                        print(f"Sondeo TLS pendiente: {exc}", file=sys.stderr, flush=True)
+                    else:
+                        if observed != pin:
+                            raise ValueError("cambió el certificado durante el alta")
+                time.sleep(1)
+                continue
+            if uid_of(conn) != 0:
+                raise ValueError("el buzón de alta no pertenece a root")
+            conn.sendall(b"estado")
+            response = conn.recv(16)
+            if response == b"MANUAL":
+                return True
+            if response != b"ALTA":
+                raise ValueError("respuesta de alta inválida")
+            return
+    raise RuntimeError("alta sin confirmar; consulta el registro del ensayo")
+
+
+def submit(pin):
+    require_local_user()
+    invocation = current_invocation()
+    address = mailbox(invocation)
+    sender = desktop_send()
+    with sender.advertising(ba_registration=True) as wake:
+        ep, _ = discovered(sender.find_while_advertising(), pin=pin)
+        submit_endpoint(address, ep)
+        print("Par verificado; manteniendo el anuncio Bluetooth durante el alta.", flush=True)
+        return wait_registration(invocation, wake, ep, pin)
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     modes = cli.add_subparsers(dest="mode", required=True)
     modes.add_parser("anclar").add_argument("nombre")
     modes.add_parser("verificar").add_argument("pin")
-    modes.add_parser("enviar").add_argument("pin")
-    modes.add_parser("reintentar").add_argument("pin")
+    for mode in ('enviar', 'reintentar'):
+        transfer = modes.add_parser(mode)
+        transfer.add_argument('pin')
+        transfer.add_argument('--video', nargs=2, metavar=('MP4', 'SHA256'))
     internal = modes.add_parser("escuchar")
     internal.add_argument("invocation")
     internal.add_argument("uid", type=int)
@@ -428,19 +502,23 @@ def main():
     alta.add_argument("invocation")
     alta.add_argument("uid", type=int)
     alta.add_argument("selection", type=Path)
+    profile = alta.add_mutually_exclusive_group()
+    profile.add_argument('--video-sha256', type=pin_format)
+    profile.add_argument('--manual', action='store_true')
     args = cli.parse_args()
     try:
         if args.mode == "anclar":
             print(discovered(local_find(), name=args.nombre)[1])
         elif args.mode == "verificar":
-            submit(pin_format(args.pin))
-            print("Par verificado para la captura; espera ALTA OK.")
+            manual = submit(pin_format(args.pin))
+            print("ALTA OK: usa Hytsidrop y AirDrop durante 6 minutos." if manual else
+                  "ALTA OK: puedes ejecutar enviar.")
         elif args.mode in ("enviar", "reintentar"):
-            send_sample(pin_format(args.pin), retry=args.mode == "reintentar")
+            send_sample(pin_format(args.pin), retry=args.mode == "reintentar", video=args.video)
         elif args.mode == "servir-alta":
             if os.geteuid() != 0 or args.uid <= 0:
                 raise ValueError("se requiere un servicio root y un UID local no root")
-            serve_alta(args.invocation, args.uid, json.loads(args.selection.read_text()))
+            serve_alta(args.invocation, args.uid, json.loads(args.selection.read_text()), args.video_sha256, args.manual)
         else:
             if os.geteuid() != 0 or args.uid <= 0:
                 raise ValueError("se requiere un servicio root y un UID local no root")

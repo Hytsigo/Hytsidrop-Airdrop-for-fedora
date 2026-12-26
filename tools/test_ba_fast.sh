@@ -8,6 +8,8 @@ sed -e "s|/run/|$tmp/run/|g" -e "s|/etc/systemd/|$tmp/etc/systemd/|g" \
     -e "s|/sys/module/|$tmp/sys/module/|g" -e "s|/usr/local/libexec/|$tmp/lib/|g" \
     "$test_script" > "$tmp/mock.sh"
 source "$tmp/mock.sh"
+[[ $(render_override 0 0 1 0 1) == *'Environment=HYTSIDROP_TX_BA_BATCH10=1'* ]]
+[[ $(render_override 0 0 1 0) != *'HYTSIDROP_TX_BA_BATCH10'* ]]
 [[ $resume == "$tmp/"* && $selector == "$tmp/"* && $fast_run == "$tmp/"* &&
     $fast_conf == "$tmp/"* && $params == "$tmp/"* && $fast_dir == "$tmp/"* ]]
 mkdir -p "$resume" "$fast_run" "$fast_dir" "$(dirname "$fast_conf")" "$params"

@@ -96,7 +96,7 @@ class PeerSelection(unittest.TestCase):
               patch.object(ba, "neighbor", return_value=MAC),
               patch.object(ba, "tls_fingerprint", side_effect=refused) as tls,
               patch.object(ba, "peer_rows", side_effect=URLError(refused)) as rows):
-            with self.assertRaisesRegex(ValueError, "TCP/TLS.*Connection refused"):
+            with self.assertRaises(ConnectionRefusedError):
                 ba.revalidate(SELECTION)
             rows.assert_not_called()
             tls.side_effect = None
@@ -189,12 +189,41 @@ class PeerSelection(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "sin sudo"):
                 ba.local_find()
 
+    def test_registration_stops_if_invocation_changes(self):
+        wake = MagicMock()
+        wake.poll.return_value = None
+        conn = MagicMock()
+        conn.connect.side_effect = ConnectionRefusedError()
+        with (patch.object(ba.socket, 'socket') as sock,
+              patch.object(ba.socket, 'if_nametoindex', return_value=3),
+              patch.object(ba, 'current_invocation', return_value='2' * 32)):
+            sock.return_value.__enter__.return_value = conn
+            with self.assertRaisesRegex(RuntimeError, 'terminó durante el alta'):
+                ba.wait_registration('1' * 32, wake, ('fe80::1234', 8770), PIN)
+        conn.sendall.assert_not_called()
+
+    def test_manual_session_reports_status_without_granting_upload(self):
+        server, status, upload = MagicMock(), MagicMock(), MagicMock()
+        server.__enter__.return_value = server
+        server.accept.side_effect = [(status, None), (upload, None), TimeoutError()]
+        status.recv.return_value = b'estado'
+        upload.recv.return_value = ba.alta_request(PIN, False)
+        with (patch.object(ba.socket, 'socket', return_value=server),
+              patch.object(ba, 'uid_of', return_value=1000),
+              patch.object(ba.time, 'sleep'), patch('builtins.print')):
+            ba.serve_alta('1' * 32, 1000, SELECTION, manual=True)
+        status.sendall.assert_called_once_with(b'MANUAL')
+        upload.sendall.assert_not_called()
+
     def exercise_alta(self, *, outcome, revalidation_error=None, expire_on_revalidation=False):
         server = MagicMock()
         server.__enter__.return_value = server
         first, retry = [ba.alta_request(PIN, flag) for flag in (False, True)]
         foreign, early, wrong_pin, wrong_sample, client, duplicate, again, third = clients = [
             MagicMock() for _ in range(8)]
+        status = MagicMock()
+        status.recv.return_value = b'estado'
+        clients.insert(1, status)
         server.accept.side_effect = [*((c, None) for c in clients), TimeoutError()]
         early.recv.return_value = retry
         wrong_pin.recv.return_value = ba.alta_request("0" * 64, False)
@@ -213,12 +242,13 @@ class PeerSelection(unittest.TestCase):
                 raise revalidation_error
 
         with (patch.object(ba.socket, "socket", return_value=server),
-              patch.object(ba, "uid_of", side_effect=[9000] + [1000] * 7),
+              patch.object(ba, "uid_of", side_effect=[9000] + [1000] * 8),
               patch.object(ba, "revalidate", side_effect=revalidation) as verify,
               patch.object(ba.time, "monotonic", side_effect=lambda: now),
               patch.object(ba.time, "sleep"), patch("builtins.print")):
             ba.serve_alta("1" * 32, 1000, SELECTION)
         server.bind.assert_called_once_with(ba.mailbox("1" * 32, alta=True))
+        status.sendall.assert_called_once_with(b'ALTA')
         for other in (foreign, early, wrong_pin, wrong_sample, duplicate, third):
             other.sendall.assert_not_called()
         grant = b'["fe80::1234", 8770, 190]'

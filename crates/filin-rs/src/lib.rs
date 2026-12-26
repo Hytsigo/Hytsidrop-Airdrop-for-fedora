@@ -6868,6 +6868,8 @@ pub mod runtime {
         let ba_enabled = fixed_radio && rtl8821 && !external_ap && links.anchor_channel == 149
             && tx_retransmits == 0 && std::env::var("HYTSIDROP_TX_BA").as_deref() == Ok("1");
         let mut ba_peer = None;
+        let ba_batch = ba_enabled && std::env::var("HYTSIDROP_TX_BA_BATCH10").as_deref() == Ok("1");
+        let ba_start = ba_batch && std::env::var("HYTSIDROP_TX_BA_START").as_deref() == Ok("1");
         let ba_window = ba_enabled
             && std::env::var("HYTSIDROP_TX_BA_WINDOW").as_deref() == Ok("1");
         let ba_refill = ba_enabled && !tx_pollout_qos
@@ -7651,7 +7653,9 @@ pub mod runtime {
             if selector_dirty { continue; }
             if fds[1].revents & libc::POLLIN != 0 || drain_buffer {
                 const MAX_TX_BATCH: usize = 32;
-                for _ in 0..MAX_TX_BATCH {
+                let mut remaining = MAX_TX_BATCH;
+                while remaining > 0 {
+                    remaining -= 1;
                     if pending_tx.is_some() {
                         break;
                     }
@@ -7731,9 +7735,14 @@ pub mod runtime {
                             };
                             let adaptive = upload_rate;
                             let upload_rate = upload_rate.for_frame(&tap_buf[..len]);
-                            let qos = ba_peer == Some(dst) && src == links.self_addr
-                                && tx_channel == 149 && bulk_segment(&tap_buf[..len]).is_some()
-                                && awdl_state.peers.get(&dst).is_some_and(|peer| peer.is_valid);
+                            // Start BA with the first TLS payload rather than waiting for
+                            // a full-sized segment. Never wait for more data on short writes.
+                            let ba_payload = if ba_peer == Some(dst) && src == links.self_addr
+                                && tx_channel == 149 && awdl_state.peers.get(&dst).is_some_and(|peer| peer.is_valid) {
+                                upload_segment(&tap_buf[..len], if ba_start { 1 } else { 512 })
+                            } else { None };
+                            let qos = ba_payload.is_some();
+                            let short = ba_payload.is_some_and(|(_, size)| size < 512);
                             let mut frame = PendingFrame {
                                 synack,
                                 receiver_return,
@@ -7781,8 +7790,50 @@ pub mod runtime {
                                 }
                             }
                             if qos {
-                                if ba_window { ba_budget.bulk(&links.packet, now_us); }
+                                if ba_window && !short { ba_budget.bulk(&links.packet, now_us); }
+                                metrics.window.ba_qos_total.short_payloads += u64::from(short);
                                 metrics.window.ba_qos_total.note_prepared(frame.radiotap_frame.len());
+                                if ba_batch && !short && !receiver_return && remaining > 0 {
+                                    let mut batch = Vec::with_capacity(BA_BATCH);
+                                    batch.push(std::mem::take(&mut frame.radiotap_frame));
+                                    for i in 0..remaining.min(BA_BATCH - 1) {
+                                        if i == buffered.len() {
+                                            match links.tap.read(&mut lookahead) {
+                                                Ok(n) => buffered.push_back(lookahead[..n].to_vec()),
+                                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                                Err(_) => return Err(Error::Io),
+                                            }
+                                        }
+                                        let eth = &buffered[i];
+                                        if bulk_segment(eth).is_none() || eth[..12] != tap_buf[..12]
+                                            || eth[22..58] != tap_buf[22..58] { break; }
+                                        let next = awdl_state.tx_seq.wrapping_add(i as u16);
+                                        let Ok(body) = awdl::encapsulate_ethernet_payload(eth, next) else { break };
+                                        batch.push(ba_data(dst, src, next, &body));
+                                    }
+                                    if batch.len() > 1 && crate::schedule::fixed_send_decision(
+                                        &dst, &awdl_state.peers, host_time_us()) == crate::schedule::DataSendDecision::Send {
+                                        let stats = &mut metrics.window.ba_qos_total;
+                                        let n = send_ba_batch(links.packet.as_raw_fd(), &batch);
+                                        stats.batch_calls += 1;
+                                        stats.batch_accepted[n] += 1;
+                                        if n > 0 {
+                                            stats.note_accepted(batch[0].len(), 0);
+                                            last_injected_seq = seq;
+                                            // Only the accepted prefix owns AWDL sequence numbers.
+                                            for data in &batch[1..n] {
+                                                buffered.pop_front();
+                                                remaining -= 1;
+                                                last_injected_seq = awdl_state.next_data_seq();
+                                                stats.note_prepared(data.len());
+                                                stats.note_accepted(data.len(), 0);
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                    // On EAGAIN use the normal single-frame hold path.
+                                    frame.radiotap_frame = batch.swap_remove(0);
+                                }
                             }
                             // Multicast/broadcast frames (mDNS announce,
                             // NDP, broadcast) are spread across every
@@ -8883,6 +8934,15 @@ pub mod runtime {
             p
         }
         let promoted = UploadRate::Adaptive(51000);
+        for size in [1, 128, 511] {
+            let small = segment(42, size);
+            assert_eq!(upload_segment(&small, 1), Some((42, size)));
+            assert_eq!(bulk_segment(&small), None);
+        }
+        assert_eq!(upload_segment(&segment(42, 0), 1), None);
+        let mut inbound = segment(42, 100);
+        inbound[54..56].copy_from_slice(&8771u16.to_be_bytes());
+        assert_eq!(upload_segment(&inbound, 1), None);
         let large = segment(1, 1378);
         assert!(promoted.single_ack(149, &large));
         assert!(promoted.single_ack(149, &segment(1, 924)));
@@ -9065,13 +9125,64 @@ pub mod runtime {
         assert_eq!(mac.bssid, AWDL_BSSID);
     }
 
+    const BA_BATCH: usize = 10;
+
+    fn send_ba_batch(fd: libc::c_int, frames: &[Vec<u8>]) -> usize {
+        assert!(frames.len() <= BA_BATCH);
+        // SAFETY: zeroed headers have null pointers and zero lengths. The iovecs
+        // and their immutable datagram buffers live through synchronous sendmmsg.
+        let mut msgs: [libc::mmsghdr; BA_BATCH] = unsafe { std::mem::zeroed() };
+        let mut iov: [libc::iovec; BA_BATCH] = unsafe { std::mem::zeroed() };
+        for (i, frame) in frames.iter().enumerate() {
+            iov[i].iov_base = frame.as_ptr().cast_mut().cast();
+            iov[i].iov_len = frame.len();
+            msgs[i].msg_hdr.msg_iov = &mut iov[i];
+            msgs[i].msg_hdr.msg_iovlen = 1;
+        }
+        // AF_PACKET accepts whole datagrams. Never resubmit a positive prefix.
+        let n = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr(), frames.len() as _, libc::MSG_DONTWAIT) };
+        n.max(0) as usize
+    }
+
+    #[test]
+    fn ba_batch_preserves_datagrams_under_pressure() {
+        use std::os::{fd::AsRawFd, unix::net::UnixDatagram};
+        let (tx, rx) = UnixDatagram::pair().unwrap();
+        rx.set_nonblocking(true).unwrap();
+        let mut sent = 0usize;
+        let mut received = 0usize;
+        let mut partial = false;
+        while sent < 4096 {
+            let frames: Vec<_> = (sent..sent + BA_BATCH).map(|i| vec![i as u8; 1500]).collect();
+            let n = send_ba_batch(tx.as_raw_fd(), &frames);
+            if sent == 0 { assert_eq!(n, BA_BATCH); }
+            partial |= n > 0 && n < BA_BATCH;
+            sent += n;
+            if n == 0 || sent >= 4096 {
+                let drain = if sent >= 4096 { sent - received } else { 5 };
+                for _ in 0..drain {
+                    let mut buf = [0; 1501];
+                    assert_eq!(rx.recv(&mut buf).unwrap(), 1500);
+                    assert_eq!(buf[..1500], [received as u8; 1500]);
+                    received += 1;
+                }
+            }
+        }
+        assert!(partial);
+        assert_eq!(sent, received);
+    }
+
     fn bulk_segment(eth: &[u8]) -> Option<(u32, usize)> {
+        upload_segment(eth, 512)
+    }
+
+    fn upload_segment(eth: &[u8], minimum: usize) -> Option<(u32, usize)> {
         if eth.len() > 1464 || eth.get(20) != Some(&6) || eth[0] & 1 != 0 {
             return None;
         }
         let (6, tcp) = crate::discovery::transport(eth)? else { return None };
         let header = usize::from(tcp[12] >> 4) * 4;
-        if header < 20 || tcp.len() < header + 512 || tcp.len() + 54 != eth.len()
+        if header < 20 || tcp.len() < header + minimum || tcp.len() + 54 != eth.len()
             || tcp[13] & !8 != 0x10 || tcp[..2] == 8771u16.to_be_bytes() {
             return None;
         }
