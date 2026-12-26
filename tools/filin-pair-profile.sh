@@ -14,9 +14,9 @@ prop() { systemctl show "$unit" -p "$1" --value; }
 absent() { [[ ! -e $1 && ! -L $1 ]]; }
 
 case ${1:-} in
-    check|baseline|retain-on|retain-off|return24-on|return24-off|restore) [[ $# == 1 ]] || die 'Argumentos inesperados' ;;
+    check|baseline|retain-on|retain-off|window-on|window-off|return24-on|return24-off|restore) [[ $# == 1 ]] || die 'Argumentos inesperados' ;;
     stage) [[ $# == 3 && $3 =~ ^[a-f0-9]{64}$ ]] || die 'stage BINARIO SHA256' ;;
-    *) die 'Uso: check | stage BINARIO SHA256 | baseline | retain-on | retain-off | return24-on | return24-off | restore' ;;
+    *) die 'Uso: check | stage BINARIO SHA256 | baseline | retain-on | retain-off | window-on | window-off | return24-on | return24-off | restore' ;;
 esac
 [[ $EUID == 0 ]] || die 'Requiere una terminal de operador root'
 
@@ -133,6 +133,21 @@ case $1 in
         absent "$session/retain-pair" || die 'retain-pair ya está activo'
         touch -- "$session/retain-pair"
         printf 'retain-pair activo para el siguiente ensayo\n'
+        ;;
+    window-on|window-off)
+        standard_flags
+        marker=$session/retain-pair
+        [[ -f $marker && ! -L $marker && $(stat -c %u "$marker") == 0 ]] ||
+            die 'Activa retain-on antes de seleccionar la ventana'
+        grep -aFq 'AWDL adaptive pair window' "/proc/$pid/exe" || die 'Binario sin ventana de pares'
+        idle
+        if [[ $1 == window-on ]]; then
+            printf 'window\n' > "$marker"
+            printf 'Retención por tiempo solicitada (2 ms)\n'
+        else
+            : > "$marker"
+            printf 'Retención original solicitada (dos reintentos)\n'
+        fi
         ;;
     retain-off)
         standard_flags

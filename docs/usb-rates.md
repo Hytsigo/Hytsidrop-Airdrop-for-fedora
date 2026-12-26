@@ -119,3 +119,52 @@ sudo systemd-run --unit=hytsidrop-usb-rates --collect --service-type=exec \
 ```
 
 El selector arranca en modo adaptativo y la MTU de mon0 se ajusta temporalmente a 3900. Se puede consultar `/sys/module/rtw88_usb/parameters/awdl_stats` durante la ventana. `sudo systemctl stop hytsidrop-usb-rates` solicita el cierre anticipado. La restauración espera a que terminen las conexiones AWDL y puede prolongarse si un socket queda abierto. Comprobar en `journalctl -u hytsidrop-usb-rates` que terminó la restauración, que el servicio USB está activo y que se recuperaron la MTU y el montaje previos. No editar el script durante la ejecución.
+
+## Ventana de reintento para pares HT40
+
+El 26 de diciembre de 2026 a las 12:50 (Bogotá), el control con retención por dos reintentos completó 61 227 027 bytes originales en 14,908 s con HTTP 200 en el iPhone 14 estándar. El caudal de archivo fue de 4,107 MB/s. Filin aceptó directamente 14 383 pares y conservó otros 9 981 tras EAGAIN. De estos últimos, recuperó 5 468, abandonó 30 por cambio de secuencia y agotó el margen de reintentos en 4 483. Abandonar un par devuelve los originales al envío individual en orden. El contador no mide pérdidas por radio.
+
+El experimento permite que el socket libere al menos un hueco para el par. Antes, procesar tráfico de recepción podía provocar dos intentos casi consecutivos. Ahora el primer EAGAIN abre un plazo monotónico de 2 ms. El bucle de eventos sigue atendiendo los anuncios y la recepción. Prueba a los 100 µs, después a intervalos de 200 y 400 µs, con un último intento al vencer el plazo. Un primer aviso POLLOUT puede adelantar la prueba. Si el socket continúa lleno, vuelve al temporizador para evitar un bucle de avisos. La planificación del sistema puede retrasar el despertar.
+
+Cada envío vuelve a consultar la disponibilidad AWDL. Cuando el par de dispositivos pierde esa disponibilidad, filin desarma el temporizador hasta que pueda volver a intentarlo. Si cambia la secuencia, recupera la trama original sin reutilizar el número. Solo consume el segundo segmento después de aceptar el par. Este modo requiere HT40 adaptativo promovido en 149, single-ack y retención de pares estándar. Quedan fuera BA, AP externo, burst, data-socket y las tramas de retorno del receptor.
+
+### Prueba local
+
+Desde la raíz del proyecto, con namespaces de usuario disponibles, se pueden reproducir tres series sin usar radios ni archivos del usuario.
+
+```bash
+cargo test --locked --offline -p filin-rs modeled_pair_retention -- --nocapture
+bash tools/bench_filin_queue.sh --window
+bash tools/bench_filin_queue.sh --window-slow
+bash tools/bench_filin_queue.sh --window-rx
+```
+
+Cada serie veth alterna control, ventana, ventana y control. Cada pasada verifica los 8 192 segmentos de 1 378 bytes útiles en orden y compara su contenido completo. La cola del emisor tiene 64 KiB efectivos. El monitor en silencio simula un despertar de mantenimiento a los 4 ms. El tercer escenario añade tráfico sintético de vuelta desde otra hebra con esperas de 200 µs. El modelo separado usa tiempos de servicio supuestos y comprueba también cambios de secuencia y pausas de disponibilidad.
+
+| Primera serie veth | Control, MB/s | Ventana, MB/s | Pares en control | Pares con ventana |
+|---|---|---|---|---|
+| 120 Mbit/s | 11,612 y 11,647 | 13,651 y 13,730 | 4096 y 4096 | 4096 y 4096 |
+| 32 Mbit/s | 3,675 y 3,681 | 3,677 y 3,681 | 4096 y 4096 | 4096 y 4096 |
+| 32 Mbit/s con retorno | 3,645 y 3,666 | 3,675 y 3,670 | 2358 y 2246 | 4096 y 4096 |
+
+Al repetir la serie de 32 Mbit/s con retorno, el control agrupó 2 119 y 2 308 pares y la ventana volvió a agrupar 4 096 en ambas pasadas. Las tres series y sus repeticiones terminaron con cero descartes de la cola virtual. A 120 Mbit/s se reducen esperas del emisor. A 32 Mbit/s con retorno se agrupan más segmentos y apenas varía el caudal. El limitador virtual cobra principalmente por byte. La prueba omite contención de radio, ACK de enlace, firmware USB y respuestas de iOS. Los resultados no acreditan 10 MB/s en AirDrop.
+
+### Activación y vuelta al control
+
+En este host, el despliegue de la rama experimental se realizó con USB rápida activa y en reposo, single-ack activo y retain-pair vacío. El [despliegue](../tools/deploy-filin-pair-baseline.sh) comprueba las dos huellas concretas de esta compilación, protege el reinicio de la USB y verifica la ruta de wlo1 y el proceso nuevo. El respaldo local es `filin.before-pair-window`. Una compilación distinta requiere revisar las huellas antes de desplegar.
+
+```bash
+# Una sola vez, desde el binario de referencia y con la USB en reposo
+sudo bash tools/deploy-filin-pair-baseline.sh deploy-window
+
+# Alternar por separado, entre cargas, en la misma sesión
+sudo bash tools/filin-pair-profile.sh window-off
+sudo bash tools/filin-pair-profile.sh window-on
+
+# Recuperar el binario original y la retención de dos reintentos
+sudo bash tools/deploy-filin-pair-baseline.sh restore-window
+```
+
+Los selectores de /run se pierden al reiniciar la USB. Con el binario nuevo y una sesión rápida recién iniciada, usar `baseline`, luego `retain-on` y finalmente `window-on` en el [selector de perfil](../tools/filin-pair-profile.sh). El contenido exacto `window` seguido de salto de línea solicita la variante. El marcador vacío selecciona el control.
+
+Comprobar en el journal el cambio de `AWDL adaptive pair window` antes del siguiente envío manual. En `AWDL adaptive pair totals`, `windowed` cuenta pares retenidos bajo la política nueva, `late_recovered` cuenta aceptaciones después de al menos dos reintentos bloqueados consecutivos y `writable_wakes` cuenta avisos de escritura. Comparar `exhausted / held`, retransmisiones TCP, bytes confirmados el primer segundo y bytes originales divididos por el tiempo hasta HTTP 200. Mantener el mismo teléfono, archivo y posición. Medir también el sentido inverso antes de integrar la rama.

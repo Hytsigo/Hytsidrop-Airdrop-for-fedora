@@ -284,6 +284,12 @@ fn isolated_pairs() {
     state.tx_seq = u16::MAX;
     let counters = crate::introspect::Counters::new();
     let mut metrics = crate::rx_metrics::Metrics::new(0);
+    if std::env::var_os("HYT_PAIR_WINDOW").is_some() {
+        for window in [false, true, true, false] {
+            isolated_retry(&links, &rx, &mut state, &counters, window);
+        }
+        return;
+    }
     for mode in ["base", "burst", "split", "split", "burst", "base"] {
         let mut budget = UploadBudget::default();
         let mut usb = UsbTx { ifindex: index, ..Default::default() };
@@ -363,6 +369,120 @@ fn isolated_pairs() {
     }
 }
 
+// Real AF_PACKET pressure. Feed the same logical segments to both policies,
+// including singleton fallback. Validate the full decoded stream on the peer.
+fn isolated_retry(
+    links: &Links, rx: &os::packet::PacketSocket, state: &mut crate::state::AwdlState,
+    counters: &crate::introspect::Counters, window: bool,
+) {
+    let mut metrics = crate::rx_metrics::Metrics::new(0);
+    let mut guard = PairGuard { selective: true, track_pairs: true, ..Default::default() };
+    let mut usb = UsbTx::default();
+    let mut paired = 0;
+    let start = Instant::now();
+    let mut rx_wakes = 0;
+    let inject_rx = std::env::var_os("HYT_PAIR_RX").is_some();
+    std::thread::scope(|scope| {
+        // Simulate unrelated monitor activity at the transmitting socket.
+        // The separate thread and private veth never touch the radio.
+        let (stop, done) = std::sync::mpsc::channel::<()>();
+        if inject_rx {
+            scope.spawn(move || {
+                let tx = os::packet::PacketSocket::open_bound("hytbench1").unwrap();
+                let mut reverse = [0u8; 64];
+                reverse[..6].copy_from_slice(&SRC);
+                reverse[6..12].copy_from_slice(&DST);
+                reverse[12..14].copy_from_slice(&[0x88, 0xb6]);
+                while matches!(done.recv_timeout(Duration::from_micros(200)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout))
+                {
+                    assert_eq!(tx.send(&reverse).unwrap(), reverse.len());
+                }
+            });
+        }
+        let receiver = scope.spawn(|| {
+            let mut buf = [0; 4096];
+            let mut index = 0;
+            while index < COUNT {
+                assert!(start.elapsed() < Duration::from_secs(15), "missing {index}");
+                match rx.recv(&mut buf) {
+                    Ok(n) if n >= 14 && buf[12..14] == [0x88, 0xb5] => {
+                        let (_, frames, _, _) = decapsulate_rx_data(&buf[14..n]).unwrap();
+                        for f in frames {
+                            assert_eq!(f.bytes, segment(index));
+                            index += 1;
+                        }
+                    }
+                    Ok(_) => (),
+                    Err(e) if e.errno() == libc::EAGAIN => { wait(rx.as_raw_fd(), libc::POLLIN, 100); }
+                    Err(e) => panic!("{e:?}"),
+                }
+            }
+            assert_eq!(index, COUNT);
+        });
+        let mut stream: std::collections::VecDeque<_> = (0..COUNT).map(segment).collect();
+        while let Some(first) = stream.pop_front() {
+            let seq = state.next_data_seq();
+            let body = awdl::encapsulate_ethernet_payload(&first, seq).unwrap();
+            let mac = ieee80211::build_data_frame(DST, SRC, AWDL_BSSID, seq << 4, &body);
+            let wrap = |inner: Vec<u8>| [&DST[..], &SRC, &[0x88, 0xb5], &inner].concat();
+            let mut frame = PendingFrame {
+                synack: false, receiver_return: false, ba_qos: false, hold: TxHold::default(),
+                radiotap_frame: wrap(prefixed_tx_rate(mac, true, 149, 0, UploadRate::Amsdu)),
+                dst: DST, seq, extra_retries: 0, qos_errors: 0,
+            };
+            let mut send = |p: &mut PendingFrame, st: &crate::state::AwdlState| {
+                routed_data(&mut usb, links, st, host_time_us(), p, 0, counters, &mut metrics.window)
+            };
+            state.peers.touch(DST, host_time_us());
+            assert!(guard.fresh(&first));
+            if let Some((bytes, 2)) = aggregate_prefix(&first, &stream, 1, seq) {
+                let original = std::mem::replace(&mut frame.radiotap_frame, wrap(bytes));
+                frame.hold.usb_pair = true;
+                let result = send(&mut frame, state);
+                guard.note_pair_attempt(result);
+                if result == TxOutcome::Sent {
+                    guard.finish_pair(&stream.pop_front().unwrap());
+                    state.next_data_seq();
+                    paired += 1;
+                    continue;
+                }
+                frame.hold.usb_pair = false;
+                let bytes = std::mem::replace(&mut frame.radiotap_frame, original);
+                assert!(guard.retain(bytes, result, false, window.then(host_time_us)));
+            }
+            loop {
+                assert!(start.elapsed() < Duration::from_secs(15));
+                let now = host_time_us();
+                state.peers.touch(DST, now);
+                match guard.retry_pending(&mut frame, state, &mut stream, &mut paired, now, &mut send) {
+                    TxOutcome::Sent => break,
+                    TxOutcome::Hold(HoldCause::WouldBlock) => {
+                        let mut fds = [libc::pollfd { fd: links.packet.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+                        let delay = guard.poll_wait(host_time_us());
+                        assert!(poll_tx(&mut fds, 4, delay) >= 0);
+                        if fds[0].revents & libc::POLLOUT != 0 { guard.writable(); }
+                        if fds[0].revents & libc::POLLIN != 0 {
+                            rx_wakes += 1;
+                            while links.packet.recv(&mut [0; 4096]).is_ok() {}
+                        }
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        receiver.join().unwrap();
+        drop(stop);
+    });
+    assert_eq!(paired, guard.pair_sent + guard.recovered);
+    if inject_rx { assert!(rx_wakes > 0); }
+    assert!(guard.retained > 0);
+    assert_eq!(rx.statistics().unwrap().1, 0);
+    println!("window={window} rx={rx_wakes} pairs={paired} held={} recovered={} late={} exhausted={} wakes={} MB/s={:.3}",
+        guard.retained, guard.recovered, guard.late_recovered, guard.exhausted, guard.writable_wakes,
+        (COUNT as usize * PAYLOAD) as f64 / start.elapsed().as_secs_f64() / 1e6);
+}
+
 // No sockets or privileges. Replay a continuously backlogged TAP against a
 // finite TX queue with variable completion times and stale AWDL evidence.
 // The queue/times are a model; aggregation, retry, sequencing and decoding
@@ -372,7 +492,7 @@ fn modeled_pair_retention() {
     use crate::schedule::{fixed_send_decision, DataSendDecision};
     use std::collections::VecDeque;
 
-    fn run(retain: bool, away_slots: u64, pair_us: u64, single_us: u64, offer_us: u64) -> (u64, PairGuard) {
+    fn run(retain: bool, window: bool, away_slots: u64, pair_us: u64, single_us: u64, offer_us: u64) -> (u64, PairGuard) {
         const CAPACITY: usize = 65536;
         let mut state = crate::state::AwdlState::new(SRC, "local".into(), 149, 0);
         state.tx_seq = u16::MAX - 300;
@@ -427,7 +547,7 @@ fn modeled_pair_retention() {
                 TxOutcome::Sent
             };
             let outcome = if let Some(mut frame) = pending.take() {
-                let result = guard.retry_pending(&mut frame, &mut state, &mut buffered, &mut paired, &mut send);
+                let result = guard.retry_pending(&mut frame, &mut state, &mut buffered, &mut paired, now, &mut send);
                 if matches!(result, TxOutcome::Hold(_)) { pending = Some(frame); }
                 result
             } else if next < COUNT || !buffered.is_empty() {
@@ -460,7 +580,7 @@ fn modeled_pair_retention() {
                             continue;
                         }
                         let aggregate = std::mem::replace(&mut frame.radiotap_frame, original);
-                        if retain && guard.retain(aggregate, result, false) {
+                        if retain && guard.retain(aggregate, result, false, window.then_some(now)) {
                             pending = Some(frame);
                             now += 250;
                             continue;
@@ -490,9 +610,16 @@ fn modeled_pair_retention() {
         (0, 680, 640, 0), (1, 680, 640, 0), (5, 680, 640, 0),
         (1, 680, 640, 500), (1, 680, 640, 750), (1, 250, 220, 0),
     ] {
-        for retain in [false, true] {
-            let (elapsed_us, g) = run(retain, away, pair, single, offer);
-            println!("retain={retain} away={away}/16 pair_us={pair} single_us={single} offer_us={offer} \
+        let mut control = None;
+        for (retain, window) in [(false, false), (true, false), (true, true)] {
+            let (elapsed_us, g) = run(retain, window, away, pair, single, offer);
+            if retain && !window { control = Some((elapsed_us, g.exhausted)); }
+            if window && offer == 0 && pair == 680 {
+                let (old_us, old_exhausted) = control.unwrap();
+                assert!(g.late_recovered > 0 && g.exhausted < old_exhausted);
+                assert!(elapsed_us < old_us);
+            }
+            println!("retain={retain} window={window} away={away}/16 pair_us={pair} single_us={single} offer_us={offer} \
                 model_MB/s={:.3} paired={}/{} initial_hold_awdl={} initial_would_block={} \
                 recovered={} seq_changed={} exhausted={}",
                 f64::from(COUNT) * PAYLOAD as f64 / elapsed_us as f64,

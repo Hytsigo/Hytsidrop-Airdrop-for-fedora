@@ -1,6 +1,6 @@
 #!/usr/bin/bash
 # From the reviewed checkout, in the operator's authorized root session:
-# /usr/bin/bash tools/deploy-filin-pair-baseline.sh [deploy|restore]
+# /usr/bin/bash tools/deploy-filin-pair-baseline.sh [deploy|restore|deploy-window|restore-window]
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin LC_ALL=C
 umask 077
@@ -12,6 +12,7 @@ backup=$fast/filin.before-pair-loss
 session=/run/hytsidrop-usb-rapido
 selector=/run/hytsidrop-upload-rate
 expected=47d9ba1df8f8455d60eb655f3aa38ae643837623d0ddcb430fa3c3480d7343bf
+base=af6026355b75ae1eada37f784271ec19321ab5704a41bf4be623aa22cae1ff71
 table=hytsidrop_pair_maintenance
 approval=/run/user/1000/hytsidrop-approval.sock
 
@@ -34,6 +35,14 @@ network_idle() {
 }
 variants_off() {
     absent "$session/burst" && absent "$session/retain-pair" && absent "$session/data-socket" && absent "$session/return-24"
+}
+starting_flags() {
+    if [[ ! $window ]]; then variants_off; return; fi
+    local marker=$session/retain-pair
+    absent "$session/burst" && absent "$session/data-socket" && absent "$session/return-24" &&
+        [[ -f $marker && ! -L $marker ]] && trusted "$marker" || return 1
+    if [[ ! -s $marker ]]; then return 0; fi
+    [[ $action == restore ]] && cmp -s "$marker" <(printf 'window\n')
 }
 profile() {
     local cg p exe var card
@@ -96,7 +105,26 @@ verify_baseline() {
         logs=$(journalctl -q --no-pager -u "$unit" "_SYSTEMD_INVOCATION_ID=$invocation" "_PID=$pid" \
             --grep='AWDL adaptive HT40 single-frame ACK' -o cat) || logs=
         if [[ ${logs##*$'\n'} == *'single-frame ACK '*true* ]]; then
-            idle && variants_off && [[ -f $session/single-ack && ! -L $session/single-ack ]]
+            idle && variants_off && [[ -f $session/single-ack && ! -L $session/single-ack ]] || return 1
+            if [[ $window ]]; then
+                if [[ $wanted == "$expected" && $use_window ]]; then
+                    printf 'window\n' > "$session/retain-pair" || return 1
+                    match='AWDL adaptive pair window'
+                else
+                    touch -- "$session/retain-pair" || return 1
+                    match='AWDL adaptive HT40 retain pair'
+                fi
+                for ((i=0; i<30; i++)); do
+                    logs=$(journalctl -q --no-pager -u "$unit" "_SYSTEMD_INVOCATION_ID=$invocation" "_PID=$pid" \
+                        --grep="$match" -o cat) || logs=
+                    if [[ ${logs##*$'\n'} == *"$match "*true* ]]; then
+                        idle && [[ $(wifi_stamp) == "$wifi_before" ]]
+                        return
+                    fi
+                    sleep .2
+                done
+                return 1
+            fi
             return
         fi
         sleep .2
@@ -105,10 +133,19 @@ verify_baseline() {
 }
 
 action=${1:-deploy}
-[[ $# -le 1 && $action =~ ^(deploy|restore)$ ]] || die 'Uso: deploy | restore'
+[[ $# -le 1 && $action =~ ^(deploy|restore)(-window)?$ ]] || die 'Uso: deploy | restore | deploy-window | restore-window'
+window= use_window=
+if [[ $action == *-window ]]; then
+    window=1
+    action=${action%-window}
+    base=$expected
+    expected=31386f0b2161847b667bd99a54d880f8f480d5431902fb8587a862438174a9be
+    backup=$fast/filin.before-pair-window
+fi
 [[ $EUID == 0 ]] || die 'Ejecutar desde una sesión de operador root autorizada'
 [[ -d $fast && -x $installed ]] && trusted "$fast" && trusted "$installed" || die 'Instalación no confiable'
-profile && lock_selector && idle && variants_off || die 'USB rápida no verificada o hay actividad'
+profile && lock_selector && idle && starting_flags || die 'USB rápida no verificada o hay actividad'
+if [[ $window && ( $action == deploy || -s $session/retain-pair ) ]]; then use_window=1; fi
 [[ -f $session/single-ack && ! -L $session/single-ack ]] || die 'El perfil actual no tiene single-ack'
 for conflict in /run/hytsidrop-usb-rates /run/hytsidrop-ensayo-ba /etc/hytsidrop-usb-rapido.disabled; do
     absent "$conflict" || die "Perfil incompatible: $conflict"
@@ -117,7 +154,7 @@ wifi_before=$(wifi_stamp) || die 'No se pudo confirmar la ruta interna por wlo1'
 initial=$invocation
 original=$(digest "$installed")
 if [[ $action == deploy ]]; then
-    [[ $original == af6026355b75ae1eada37f784271ec19321ab5704a41bf4be623aa22cae1ff71 ]] || die 'Se requiere la base con métricas de pares'
+    [[ $original == "$base" ]] || die 'Se requiere la versión base correspondiente'
     absent "$backup" && [[ $original != "$expected" ]] || die 'Ya existe un respaldo o está instalado el artefacto'
     source_file=$(dirname -- "${BASH_SOURCE[0]}")/../target/release/filin
     [[ -f $source_file && $(digest "$source_file") == "$expected" ]] || die 'Artefacto ausente o SHA-256 incorrecto'
@@ -127,6 +164,7 @@ else
     [[ $original == "$expected" && -f $backup ]] && trusted "$backup" || die 'No hay un respaldo aplicable'
     source_file=$backup
     wanted=$(digest "$backup")
+    [[ ! $window || $wanted == "$base" ]] || die 'La copia de referencia no coincide'
     [[ $wanted != "$original" ]] || die 'El respaldo coincide con el binario instalado'
     undo=$fast/.filin-metrics-undo
     absent "$undo" || die "Ya existe $undo; revisar la operación anterior"
@@ -188,16 +226,16 @@ dd if="$source_file" of="$tmp" status=none
 [[ $(digest "$tmp") == "$wanted" ]] || die 'El binario copiado no coincide con el SHA-256'
 if [[ $action == deploy ]]; then grep -aFq 'AWDL adaptive pair totals' "$tmp" || die 'Falta la instrumentación'; fi
 if [[ $(getenforce) != Disabled ]]; then chcon --reference="$installed" -- "$tmp"; fi
-idle && variants_off && [[ $(wifi_stamp) == "$wifi_before" ]] || die 'Cambió el estado antes de instalar'
+idle && starting_flags && [[ $(wifi_stamp) == "$wifi_before" ]] || die 'Cambió el estado antes de instalar'
 ln -T -- "$installed" "$undo"
 undo_owned=1
 mv -fT -- "$tmp" "$installed"
 tmp=
-idle && variants_off && [[ $(wifi_stamp) == "$wifi_before" ]] || die 'Cambió el estado antes del reinicio'
+idle && starting_flags && [[ $(wifi_stamp) == "$wifi_before" ]] || die 'Cambió el estado antes del reinicio'
 restart=1
 systemctl restart "$unit"
 verify_baseline "$wanted" "$initial" || die 'La nueva sesión no pasó la verificación'
 done_ok=1
 if [[ $action == restore ]]; then rm -- "$backup" "$undo"; fi
-printf 'USB: filin PID=%s InvocationID=%s SHA-256=%s; single-ack sí, burst/retain-pair/data-socket no.\n' \
-    "$pid" "$invocation" "$wanted"
+printf 'USB: filin PID=%s SHA-256=%s; single-ack sí, burst/data-socket no.\n' "$pid" "$wanted"
+if [[ $window ]]; then printf 'retain-pair activo, modo verificado: %s\n' "$match"; fi

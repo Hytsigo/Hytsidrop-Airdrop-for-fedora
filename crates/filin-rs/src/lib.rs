@@ -6860,6 +6860,7 @@ pub mod runtime {
         let pair_switch = (fixed_radio && rtl8821 && tx_retransmits == 0)
             .then(|| std::env::var_os("HYTSIDROP_USB_RETAIN_PAIR")).flatten();
         let mut retain_pairs = false;
+        let mut pair_window = false;
         let return_switch = (fixed_radio && rtl8821 && !external_ap && links.anchor_channel == 149
             && tx_retransmits == 0 && !ack_ofdm24)
             .then(|| std::env::var_os("HYTSIDROP_USB_RETURN_24")).flatten();
@@ -6981,6 +6982,16 @@ pub mod runtime {
                     }
                     if let Some(flag) = &pair_switch {
                         let enabled = std::path::Path::new(flag).is_file();
+                        // An empty marker keeps the original two-retry profile.
+                        let window = enabled && !ba_enabled && !external_ap
+                            && links.anchor_channel == 149
+                            && std::fs::metadata(flag).is_ok_and(|m| m.len() == 7)
+                            && std::fs::read(flag).is_ok_and(|v| v == b"window\n");
+                        if window != pair_window {
+                            pair_window = window;
+                            pair_guard.retry = None;
+                            tracing::info!(enabled = window, "AWDL adaptive pair window");
+                        }
                         if enabled != retain_pairs {
                             retain_pairs = enabled;
                             if !enabled {
@@ -7191,12 +7202,12 @@ pub mod runtime {
             if let Some(mut frame) = pending_tx.take() {
                 // A writable-only wake uses the existing retry, after channel
                 // and peer maintenance. Check the AWDL gate at fresh time.
-                let retry_us = if pollout_woke { host_time_us() } else { now_us };
+                let retry_us = host_time_us();
                 if pollout_woke {
                     metrics.advance(retry_us, &introspect.rx_history, true, || links.packet.statistics().ok());
                 }
                 let outcome = pair_guard.retry_pending(&mut frame, &mut awdl_state,
-                    &mut buffered, &mut paired, |frame, state| {
+                    &mut buffered, &mut paired, retry_us, |frame, state| {
                         routed_data(&mut usb, &links, state, retry_us, frame, tx_retransmits,
                             &introspect.counters, &mut metrics.window)
                     });
@@ -7241,16 +7252,21 @@ pub mod runtime {
             }
             let drain_buffer = !buffered.is_empty() && pending_tx.is_none();
             let poll_timeout_ms = if drain_buffer { 0 } else { announce.poll_timeout_ms(before_poll_us) };
-            // SAFETY: fds remains valid throughout poll; negative fds are ignored.
-            let rc =
-                unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_timeout_ms) };
+            let wait = pair_guard.poll_wait(before_poll_us);
+            let rc = poll_tx(&mut fds, poll_timeout_ms, wait);
             if rc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
                 return Err(Error::Poll);
+            }
+            if wait.is_some() && fds[0].revents & libc::POLLOUT != 0 {
+                pair_guard.writable();
             }
             if poll_revents_is_error(fds[2].revents) { usb.fail(libc::EIO); }
             let usb_ready = fds[2].revents == libc::POLLOUT;
             if usb_ready { usb.wake(host_time_us()); }
-            pollout_woke = ((fds[0].events & libc::POLLOUT != 0
+            pollout_woke = ((wait.is_none() && fds[0].events & libc::POLLOUT != 0
                 && is_pollout_only_wake(fds[0].revents, fds[1].revents))
                 || (usb_ready && fds[0].revents == 0 && fds[1].revents == 0))
                 && announce.poll_timeout_ms(host_time_us()) > 0;
@@ -7559,7 +7575,7 @@ pub mod runtime {
                     let now_us = host_time_us();
                     metrics.advance(now_us, &introspect.rx_history, true, || links.packet.statistics().ok());
                     match pair_guard.retry_pending(&mut frame, &mut awdl_state,
-                        &mut buffered, &mut paired, |frame, state| {
+                        &mut buffered, &mut paired, now_us, |frame, state| {
                             routed_data(&mut usb, &links, state, now_us, frame, tx_retransmits,
                                 &introspect.counters, &mut metrics.window)
                         }) {
@@ -7834,7 +7850,10 @@ pub mod runtime {
                                         }
                                         let aggregate = std::mem::replace(&mut frame.radiotap_frame, original);
                                         if retain_pairs && count == 2 && !large && pair_guard.selective
-                                            && pair_guard.retain(aggregate, result, waited)
+                                            && pair_guard.retain(aggregate, result, waited,
+                                                (pair_window && usb_single_ack && !usb_burst
+                                                    && usb.port == 0 && pair_guard.track_pairs)
+                                                    .then(host_time_us))
                                         {
                                             pending_tx = Some(frame);
                                             break;
@@ -8341,6 +8360,21 @@ pub mod runtime {
         assert_eq!((wait.probes, wait.hits), (21, 1));
     }
 
+    fn poll_tx(fds: &mut [libc::pollfd], poll_timeout_ms: i32, wait: Option<(u64, bool)>) -> i32 {
+        // Keep RX and announcement deadlines live even if AF_PACKET only
+        // reports POLLOUT after draining well past one free frame.
+        if let Some((delay_us, writable)) = wait {
+            if writable { fds[0].events |= libc::POLLOUT; }
+            let us = delay_us.min(poll_timeout_ms as u64 * 1000);
+            let ts = libc::timespec { tv_sec: 0, tv_nsec: (us * 1000) as _ };
+            // SAFETY: fds and ts live across ppoll; no signal mask change.
+            unsafe { libc::ppoll(fds.as_mut_ptr(), fds.len() as _, &ts, std::ptr::null()) }
+        } else {
+            // SAFETY: fds remains valid throughout poll; negative fds are ignored.
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, poll_timeout_ms) }
+        }
+    }
+
     // Never keep pairing retransmissions on a peer that ignores QoS A-MSDU.
     #[derive(Default)]
     struct PairGuard {
@@ -8354,6 +8388,9 @@ pub mod runtime {
         seq_changed: u64,
         exhausted: u64,
         rejected: u64,
+        windowed: u64,
+        late_recovered: u64,
+        writable_wakes: u64,
         wait: PairWait,
         large_failed: bool,
         flow: Option<[u8; 36]>,
@@ -8376,9 +8413,46 @@ pub mod runtime {
         bytes: Vec<u8>,
         blocked: u8,
         waited: bool,
+        window: Option<PairWindow>,
+    }
+
+    // Only charge consecutive socket pressure. A closed AWDL window waits
+    // for peer activity as usual, without an extra timer or POLLOUT spin.
+    #[derive(Default)]
+    struct PairWindow {
+        deadline: Option<u64>,
+        probe: u64,
+        woke: bool,
+    }
+
+    impl PairWindow {
+        const LIMIT_US: u64 = 2_000;
+
+        fn defer(&mut self, now: u64, blocked: u8) -> bool {
+            let end = *self.deadline.get_or_insert_with(|| now.saturating_add(Self::LIMIT_US));
+            if now >= end { return false; }
+            self.probe = now.saturating_add(100 << blocked.min(2)).min(end);
+            true
+        }
     }
 
     impl PairGuard {
+        fn poll_wait(&self, now: u64) -> Option<(u64, bool)> {
+            let window = self.retry.as_ref()?.window.as_ref()?;
+            window.deadline?;
+            Some((window.probe.saturating_sub(now), !window.woke))
+        }
+
+        fn writable(&mut self) {
+            if let Some(window) = self.retry.as_mut().and_then(|pair| pair.window.as_mut()) {
+                // One early probe per pressure episode. If readiness was
+                // spurious the timer alone drives the remaining attempts.
+                window.woke = true;
+                window.probe = 0;
+                self.writable_wakes += 1;
+            }
+        }
+
         fn note_pair_attempt(&mut self, result: TxOutcome) {
             *match result {
                 TxOutcome::Sent => &mut self.pair_sent,
@@ -8394,15 +8468,23 @@ pub mod runtime {
                 held = self.retained, recovered = self.recovered, seq_changed = self.seq_changed,
                 exhausted = self.exhausted, rejected = self.rejected,
                 paired_repeats = self.paired_repeats, bursts = self.bursts,
+                windowed = self.windowed, late_recovered = self.late_recovered,
+                writable_wakes = self.writable_wakes,
                 "AWDL adaptive pair totals");
         }
 
-        fn retain(&mut self, bytes: Vec<u8>, outcome: TxOutcome, waited: bool) -> bool {
+        fn retain(&mut self, bytes: Vec<u8>, outcome: TxOutcome, waited: bool, window_us: Option<u64>) -> bool {
             if !matches!(outcome, TxOutcome::Hold(HoldCause::Awdl | HoldCause::WouldBlock)) {
                 return false;
             }
             self.retained += 1;
-            self.retry = Some(HeldPair { bytes, blocked: 0, waited });
+            let window = window_us.map(|now| {
+                self.windowed += 1;
+                let mut window = PairWindow::default();
+                if outcome == TxOutcome::Hold(HoldCause::WouldBlock) { window.defer(now, 0); }
+                window
+            });
+            self.retry = Some(HeldPair { bytes, blocked: 0, waited, window });
             true
         }
 
@@ -8414,6 +8496,7 @@ pub mod runtime {
             state: &mut crate::state::AwdlState,
             buffered: &mut std::collections::VecDeque<Vec<u8>>,
             paired: &mut u64,
+            now: u64,
             mut send: impl FnMut(&mut PendingFrame, &crate::state::AwdlState) -> TxOutcome,
         ) -> TxOutcome {
             let Some(mut candidate) = self.retry.take() else { return send(frame, state) };
@@ -8422,6 +8505,9 @@ pub mod runtime {
             // sequence. Never rewind the global sequence or reuse that number.
             if state.tx_seq != frame.seq.wrapping_add(1) || buffered.is_empty() {
                 self.seq_changed += 1;
+            } else if candidate.window.as_ref().is_some_and(|w| now < w.probe) {
+                self.retry = Some(candidate);
+                return TxOutcome::Hold(HoldCause::WouldBlock);
             } else {
                 std::mem::swap(&mut frame.radiotap_frame, &mut candidate.bytes);
                 frame.hold.usb_pair = true;
@@ -8434,18 +8520,29 @@ pub mod runtime {
                         frame.seq = state.next_data_seq();
                         *paired += 1;
                         self.recovered += 1;
+                        self.late_recovered += u64::from(candidate.blocked >= 2);
                         outcome = Some(result);
                     }
                     TxOutcome::Hold(HoldCause::Awdl) => {
+                        if let Some(w) = &mut candidate.window {
+                            *w = PairWindow::default();
+                            candidate.blocked = 0;
+                        }
                         self.retry = Some(candidate);
                         return result;
                     }
-                    TxOutcome::Hold(HoldCause::WouldBlock) if candidate.blocked == 0 => {
-                        candidate.blocked += 1;
-                        self.retry = Some(candidate);
-                        return result;
+                    TxOutcome::Hold(HoldCause::WouldBlock) => {
+                        candidate.blocked = candidate.blocked.saturating_add(1);
+                        let keep = match &mut candidate.window {
+                            Some(w) => w.defer(now, candidate.blocked),
+                            None => candidate.blocked == 1,
+                        };
+                        if keep {
+                            self.retry = Some(candidate);
+                            return result;
+                        }
+                        self.exhausted += 1;
                     }
-                    TxOutcome::Hold(HoldCause::WouldBlock) => self.exhausted += 1,
                     TxOutcome::Hold(HoldCause::Other) => self.rejected += 1,
                     TxOutcome::Drop => outcome = Some(result),
                 }
@@ -8555,8 +8652,8 @@ pub mod runtime {
             (vec![Drop], vec![2], false),
         ] {
             let mut guard = PairGuard::default();
-            assert!(!guard.retain(vec![2], Hold(HoldCause::Other), false));
-            assert!(guard.retain(vec![2], blocked, false));
+            assert!(!guard.retain(vec![2], Hold(HoldCause::Other), false, None));
+            assert!(guard.retain(vec![2], blocked, false, None));
             let mut state = crate::state::AwdlState::new([2;6], "test".into(), 149, 0);
             let mut frame = PendingFrame {
                 synack: false, receiver_return: false, ba_qos: false,
@@ -8569,7 +8666,7 @@ pub mod runtime {
             let mut attempts = vec![];
             let mut results = results.into_iter();
             loop {
-                let result = guard.retry_pending(&mut frame, &mut state, &mut queue, &mut count, |p, _| {
+                let result = guard.retry_pending(&mut frame, &mut state, &mut queue, &mut count, 0, |p, _| {
                     attempts.push(p.radiotap_frame[0]);
                     results.next().unwrap()
                 });
@@ -8586,14 +8683,72 @@ pub mod runtime {
             assert!(guard.retry.is_none());
             if committed { continue; }
 
-            assert!(guard.retain(vec![2], away, false));
+            assert!(guard.retain(vec![2], away, false, None));
             assert_eq!(state.next_data_seq(), 0); // an announcement consumed it
-            assert_eq!(guard.retry_pending(&mut frame, &mut state, &mut queue, &mut count, |p, _| {
+            assert_eq!(guard.retry_pending(&mut frame, &mut state, &mut queue, &mut count, 0, |p, _| {
                 assert_eq!(p.radiotap_frame, [1]);
                 Sent
             }), Sent);
             assert_eq!((state.tx_seq, count, guard.seq_changed), (1, 0, 1));
             assert_eq!(queue, [vec![3], vec![4]]);
+        }
+    }
+
+    #[test]
+    fn pair_window_bounds_pressure_and_respects_sequence() {
+        use TxOutcome::{Hold, Sent};
+        let blocked = Hold(HoldCause::WouldBlock);
+        let away = Hold(HoldCause::Awdl);
+        for mode in ["recover", "expire", "away", "announce"] {
+            let mut guard = PairGuard::default();
+            assert!(guard.retain(vec![2], blocked, false, Some(1000)));
+            let mut state = crate::state::AwdlState::new([2; 6], "test".into(), 149, 0);
+            let mut frame = PendingFrame {
+                synack: false, receiver_return: false, ba_qos: false, qos_errors: 0,
+                hold: TxHold::default(), dst: [4; 6], radiotap_frame: vec![1],
+                seq: state.next_data_seq(), extra_retries: 0,
+            };
+            let mut queue = std::collections::VecDeque::from([vec![3]]);
+            let mut count = 0;
+            macro_rules! retry {
+                ($time:expr, $result:expr) => {
+                    guard.retry_pending(&mut frame, &mut state, &mut queue, &mut count, $time,
+                        |p, _| if p.hold.usb_pair { $result } else { Sent })
+                };
+            }
+            assert_eq!(guard.poll_wait(1010), Some((90, true)));
+            assert_eq!(retry!(1010, Sent), blocked); // unrelated RX
+            guard.writable();
+            assert_eq!(retry!(1011, blocked), blocked); // false writable
+            assert_eq!(guard.poll_wait(1011), Some((200, false)));
+            assert_eq!(retry!(1211, blocked), blocked);
+            match mode {
+                "recover" => {
+                    assert_eq!(retry!(1611, Sent), Sent);
+                    assert_eq!((count, guard.late_recovered), (1, 1));
+                }
+                "expire" => {
+                    assert_eq!(retry!(2960, blocked), blocked);
+                    assert_eq!(guard.poll_wait(2960), Some((40, false)));
+                    assert_eq!(retry!(3000, blocked), Sent);
+                    assert_eq!((count, guard.exhausted), (0, 1));
+                }
+                "away" => {
+                    assert_eq!(retry!(1611, away), away);
+                    assert_eq!(guard.poll_wait(1611), None);
+                    assert_eq!(retry!(65000, blocked), blocked);
+                    assert_eq!(retry!(66000, Sent), Sent);
+                    assert_eq!((count, guard.exhausted), (1, 0));
+                }
+                _ => {
+                    state.next_data_seq();
+                    assert_eq!(retry!(1212, Sent), Sent);
+                    assert_eq!((count, guard.seq_changed), (0, 1));
+                }
+            }
+            assert_eq!(queue.is_empty(), count == 1);
+            assert_eq!(frame.radiotap_frame, [1]);
+            assert!(guard.retry.is_none());
         }
     }
 
