@@ -221,7 +221,9 @@ def leer_peer(peer_archivo=None, peer_stdin=False):
         raise ObservacionError("No se pudo leer una MAC de par válida") from None
 
 
-def verificar_preflight(peer, monitor=MONITOR_TEMPORAL):
+def verificar_preflight(peer, monitor=MONITOR_TEMPORAL, *, ancho_usb=40):
+    if ancho_usb not in (40, 80):
+        raise ObservacionError("Ancho USB no válido")
     validar_interfaz(monitor)
     if monitor in {INTERFAZ_OBSERVADORA, INTERFAZ_USB, INTERFAZ_USB_MONITOR}:
         raise ObservacionError("El nombre del monitor temporal no es válido")
@@ -255,7 +257,7 @@ def verificar_preflight(peer, monitor=MONITOR_TEMPORAL):
         INTERFAZ_USB,
         info_usb,
         {"primario": CANAL_AWDL, "frecuencia_mhz": FRECUENCIA_AWDL,
-         "ancho_mhz": 40, "centro_mhz": 5755},
+         "ancho_mhz": ancho_usb, "centro_mhz": 5755 if ancho_usb == 40 else 5775},
     )
 
     local = leer_mac(INTERFAZ_USB)
@@ -317,8 +319,7 @@ def verificar_monitor(monitor, contexto):
     )
     verificar_canal(
         INTERFAZ_USB, info_interfaz(INTERFAZ_USB),
-        {"primario": CANAL_AWDL, "frecuencia_mhz": FRECUENCIA_AWDL,
-         "ancho_mhz": 40, "centro_mhz": 5755},
+        contexto["canal_usb"],
     )
 
 

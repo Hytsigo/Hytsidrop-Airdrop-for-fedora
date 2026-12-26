@@ -444,3 +444,40 @@ La longitud de nueve bytes es válida. El detector también rechaza TLV
 duplicados. No se acreditó capacidad de 7935 bytes y se mantiene el
 límite conservador de 3839. Cinco segmentos completos no caben en él.
 El descubrimiento no incluyó carga de archivos.
+
+## Ensayo VHT-IBSS del 26 de diciembre de 2026
+
+La [extensión del transporte USB](../patches/rtw88-usb-awdl-vht80.patch) es experimental y se aplica después del parche de tasas. Con `awdl_rates=1 awdl_vht80=1` habilita VHT-IBSS al registrar exclusivamente la 8821CU. Las comprobaciones de canal y regulación de Linux siguen activas. No cambia el controlador PCIe. En 149/80 con centro 155, para la solicitud explícita VHT MCS7 de un flujo y guarda larga, selecciona el descriptor de 80 MHz únicamente en el camino AWDL sin estación. El firmware puede bajar la tasa. El modo HT40 sigue pidiendo HT MCS7. Esta prueba no activa BA ni anuncia capacidades al iPhone.
+
+En Fedora 43 con kernel 7.3.4-100.fc43.x86_64 se consiguió el contexto IBSS en 5745 MHz, ancho de 80 MHz y centro 5775 MHz. Un monitor temporal en la PCIe observó tramas físicas VHT de un flujo emitidas por la USB. Se enviaron pares sintéticos con EtherType experimental 0x88b5 dirigidos solo a la MAC local de wlo1. El receptor comprobó contenido y posición, contó una vez cada identificador y descartó capturas con FCS inválido. No hubo datos de archivos, IP ni interacción con teléfonos.
+
+En la primera serie con recuento parcial, VHT80 completó dos ráfagas a 4,836 y 4,793 MB/s, con 350 posiciones únicas de 383 aceptadas. HT40 completó las 512 posiciones. La repetición con cinco segundos de presupuesto de envío por modo produjo los datos siguientes.
+
+| Orden | Aceptadas por el socket de 512 previstas | Únicas en PCIe | Ráfagas completas de 128 | Finalizaciones USB por encima de 20 ms |
+|---|---:|---:|---:|---:|
+| HT40 A | 512 | 512 | 4 | 18 |
+| VHT80 A | 147 | 144 | 1 | 129 |
+| VHT80 B | 195 | 191 | 1 | 179 |
+| HT40 B | 512 | 512 | 4 | 32 |
+
+Los totales de finalizaciones son deltas entre cortes por modo. Hubo cero errores de finalización y cero descartes registrados por el capturador. De las 335 posiciones VHT80 de la repetición, 327 usaron MCS7 y ocho un MCS inferior. La ausencia de una posición en la observación independiente no permite localizar la pérdida. Los tiempos de las ráfagas usan 2 840 bytes de relleno útil por par entre primera y última posición. No miden el caudal de AirDrop. La degradación bajo carga impide recomendar VHT80 como perfil activo. Se restauraron HT40+, la MTU 3900, la retención por tiempo y la ruta de wlo1.
+
+### Repetir en este host
+
+El [ensayo local](../tools/ensayo_vht80.sh) necesita USB rápida con la ventana activa, el mismo hardware y ambas radios libres de otras pruebas. La operación detiene temporalmente el servicio USB y carga solo el transporte de laboratorio. Usar desde la raíz del proyecto, con los requisitos de compilación de [USB rápida](usb-rates.md). El modo check no transmite.
+
+```bash
+ko=$(bash tools/build_usb_rates.sh --vht80)
+python3 -B tools/check_usb_rates.py "$ko"
+sudo bash tools/ensayo_vht80.sh check "$ko"
+```
+
+Para el ensayo físico local, la restauración queda en ExecStopPost. Una serie incompleta marca la unidad como fallida aunque se haya restaurado el servicio. Confirmar la línea de restauración en el journal.
+
+```bash
+sudo systemd-run --unit=hytsidrop-vht80 --collect --wait --service-type=exec --expand-environment=no \
+  -p RuntimeMaxSec=110s -p TimeoutStopSec=100s \
+  -p "ExecStopPost=/usr/bin/bash -c 'if test -f /run/hytsidrop-vht80/ensayo_vht80.sh; then exec /usr/bin/bash /run/hytsidrop-vht80/ensayo_vht80.sh restore; fi'" \
+  /usr/bin/bash "$PWD/tools/ensayo_vht80.sh" run "$ko"
+journalctl -u hytsidrop-vht80.service -n 40
+```

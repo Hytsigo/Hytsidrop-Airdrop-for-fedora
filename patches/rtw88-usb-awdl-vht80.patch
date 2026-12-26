@@ -1,0 +1,68 @@
+Subject: [PATCH] wifi: rtw88: opt-in USB VHT IBSS laboratory profile
+
+Apply after rtw88-usb-awdl-rates.patch. No station, no forced aggregation.
+
+diff --git a/drivers/net/wireless/realtek/rtw88/usb.c b/drivers/net/wireless/realtek/rtw88/usb.c
+--- a/drivers/net/wireless/realtek/rtw88/usb.c
++++ b/drivers/net/wireless/realtek/rtw88/usb.c
+@@ -19,6 +19,13 @@
+ static bool awdl_rates;
+ module_param(awdl_rates, bool, 0444);
+ MODULE_PARM_DESC(awdl_rates, "Honor AWDL rates for unregistered peers on 8821CU channel 149 HT40+");
++
++/* Lab only: re-probe the USB radio to enable the 80 MHz IBSS trial.
++ * cfg80211 still validates chandef, spectrum restrictions and VHT support.
++ */
++static bool awdl_vht80;
++module_param(awdl_vht80, bool, 0444);
++MODULE_PARM_DESC(awdl_vht80, "Experimental VHT IBSS and explicit VHT80 MCS7 on 8821CU");
+ 
+ static bool awdl_release;
+ module_param(awdl_release, bool, 0444);
+@@ -635,6 +642,9 @@
+ 	const struct ieee80211_tx_rate *rate = &info->control.rates[0];
+ 	const struct ieee80211_supported_band *band;
+ 	struct ieee80211_vif *vif = info->control.vif;
++	bool wide = awdl_vht80 &&
++		    READ_ONCE(rtwdev->hal.current_channel) == 155 &&
++		    READ_ONCE(rtwdev->hal.current_band_width) == RTW_CHANNEL_WIDTH_80;
+ 	bool has_sta;
+ 	int idx = rate->idx;
+ 
+@@ -644,8 +654,8 @@
+ 	    info->band != NL80211_BAND_5GHZ || !vif ||
+ 	    vif->type != NL80211_IFTYPE_ADHOC ||
+ 	    READ_ONCE(rtwdev->hal.primary_channel) != 149 ||
+-	    READ_ONCE(rtwdev->hal.current_channel) != 151 ||
+-	    READ_ONCE(rtwdev->hal.current_band_width) != RTW_CHANNEL_WIDTH_40)
++	    (!wide && (READ_ONCE(rtwdev->hal.current_channel) != 151 ||
++		       READ_ONCE(rtwdev->hal.current_band_width) != RTW_CHANNEL_WIDTH_40)))
+ 		return false;
+ 
+ 	if (pkt->use_rate || pkt->dis_rate_fallback || pkt->ampdu_en ||
+@@ -677,7 +687,14 @@
+ 		default:
+ 			return false;
+ 		}
+-	} else if (idx == 7 && rate->flags == (IEEE80211_TX_RC_MCS |
++	} else if (wide && idx == 7 &&
++		   rate->flags == (IEEE80211_TX_RC_VHT_MCS |
++				   IEEE80211_TX_RC_80_MHZ_WIDTH)) {
++		pkt->rate = DESC_RATEVHT1SS_MCS7;
++		pkt->rate_id = RTW_RATEID_ARFR1_AC_1SS;
++		pkt->bw = RTW_CHANNEL_WIDTH_80;
++		pkt->short_gi = false;
++	} else if (!wide && idx == 7 && rate->flags == (IEEE80211_TX_RC_MCS |
+ 					       IEEE80211_TX_RC_40_MHZ_WIDTH)) {
+ 		pkt->rate = DESC_RATEMCS7;
+ 		pkt->rate_id = RTW_RATEID_GN_N1SS;
+@@ -1468,6 +1485,9 @@
+ 		goto err_destroy_rxwq;
+ 	}
+ 
++	if (awdl_rates && awdl_vht80 && rtwdev->chip->id == RTW_CHIP_TYPE_8821C)
++		wiphy_ext_feature_set(rtwdev->hw->wiphy, NL80211_EXT_FEATURE_VHT_IBSS);
++
+ 	ret = rtw_register_hw(rtwdev, rtwdev->hw);
+ 	if (ret) {
+ 		rtw_err(rtwdev, "failed to register hw\n");

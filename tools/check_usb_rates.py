@@ -8,8 +8,9 @@ root = Path(__file__).resolve().parents[1]
 driver = Path(sys.argv[1]).resolve().parent
 src = (driver / 'usb.c').read_text()
 policy = src[src.index('static bool rtw_usb_awdl_rate('):src.index('static int rtw_usb_tx_write(')]
+wide = 'static bool awdl_vht80;' in src
 subprocess.run(['git', 'apply', '--check', '-R', '--directory=' + str(driver.parents[4].relative_to(root)),
-                'patches/rtw88-usb-awdl-rates.patch'], cwd=root, check=True)
+                'patches/rtw88-usb-awdl-vht80.patch' if wide else 'patches/rtw88-usb-awdl-rates.patch'], cwd=root, check=True)
 program = r"""
 #include <assert.h>
 #include <stdint.h>
@@ -24,6 +25,8 @@ enum {RTW_CHIP_TYPE_8821C=1, IEEE80211_TX_CTL_INJECTED=2,
       DESC_RATE54M=11, DESC_RATEMCS7=19, RTW_RATEID_GN_N1SS=5,
       IEEE80211_TX_RC_MCS=1, IEEE80211_TX_RC_40_MHZ_WIDTH=2,
       IEEE80211_TX_CTL_REQ_TX_STATUS=8, IEEE80211_TX_CTL_NO_ACK=16, SKBTX_ANY_TSTAMP=7,
+      IEEE80211_TX_RC_VHT_MCS=4, IEEE80211_TX_RC_80_MHZ_WIDTH=16,
+      RTW_CHANNEL_WIDTH_80=2, DESC_RATEVHT1SS_MCS7=51, RTW_RATEID_ARFR1_AC_1SS=10,
       ETH_ALEN=6};
 struct ieee80211_hdr {int frame_control; u8 addr1[6],addr2[6],addr3[6];};
 struct ieee80211_vif {int type; u8 addr[6];};
@@ -43,7 +46,7 @@ struct rtw_tx_pkt_info {
     int rate_id,bw,rate,sn;
     bool report,use_rate,dis_rate_fallback,ampdu_en,short_gi;
 };
-static int selected,oversize,early,awdl_release,station;
+static int selected,oversize,early,awdl_release,station,awdl_vht80;
 #define __aligned(x)
 #define READ_ONCE(x) (x)
 #define IEEE80211_SKB_CB(s) (&(s)->info)
@@ -63,9 +66,9 @@ static int selected,oversize,early,awdl_release,station;
 """ + policy + r"""
 int main(void) {
     int cases=0;
-    for (int mode=0;mode<3;mode++)
+    for (int mode=0;mode<MODES;mode++)
     for (int enable=0;enable<2;enable++)
-    for (int test=0;test<=34;test++) {
+    for (int test=0;test<=(mode==3?38:34);test++) {
         struct ieee80211_supported_band band={3,{{240},{540},{60}}};
         struct phy phy={{NULL,&band}};
         struct hw hw={&phy};
@@ -79,6 +82,11 @@ int main(void) {
         struct ieee80211_tx_rate *rate=&s.info.control.rates[0];
         rate->idx=mode==2?7:mode;
         rate->flags=mode==2?3:0;
+        awdl_vht80=(mode==3);
+        if (awdl_vht80) {
+            dev.hal.current_channel=155; dev.hal.current_band_width=2;
+            rate->idx=7; rate->flags=20;
+        }
         struct rtw_tx_pkt_info p={.rate_id=6,.rate=4,.sn=44,.report=true};
         selected=oversize=early=station=0;
         awdl_release=enable;
@@ -99,17 +107,22 @@ int main(void) {
         case 29:s.info.flags=2;break;case 30:s.info.flags|=16;break;
         case 31:s.info.status_data_idr=1;break;case 32:s.info.status_data=1;break;
         case 33:s.tx_flags=1;break;case 34:s.sk=1;break;
+        case 35:awdl_vht80=0;break;
+        case 36:rate->idx=23;break;
+        case 37:rate->flags=3;break;
+        case 38:dev.hal.current_channel=151;dev.hal.current_band_width=1;break;
         default:s.len=2986;break;
         }
         u64 started=0;
         struct rtw_tx_pkt_info orig=p;
         bool ok=rtw_usb_awdl_rate(&dev,&p,&s,&started);
         assert(ok==(enable && test==0) && early==ok);
-        if (test>0 && test<27) {
+        if ((test>0 && test<27) || test>34) {
             assert(!memcmp(&orig,&p,sizeof(p)) && !started && !selected);
         } else {
-            assert(p.use_rate && p.rate==(mode==2?19:mode==1?11:8));
-            assert(p.bw==(mode==2) && !p.short_gi && !p.dis_rate_fallback);
+            assert(p.use_rate && p.rate==(mode==3?51:mode==2?19:mode==1?11:8));
+            assert(p.bw==(mode==3?2:mode==2) && !p.short_gi && !p.dis_rate_fallback);
+            if(mode==3) assert(p.rate_id==10);
             assert(selected==orig.report && !!started==orig.report);
             assert(oversize==(test==0));
             assert(p.report==(orig.report && !ok) && p.sn==(ok?0:44));
@@ -121,6 +134,6 @@ int main(void) {
 """
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / 'test'
-    subprocess.run(['cc', '-x', 'c', '-O2', '-Wall', '-Werror', '-', '-o', exe],
+    subprocess.run(['cc', f'-DMODES={4 if wide else 3}', '-x', 'c', '-O2', '-Wall', '-Werror', '-', '-o', exe],
                    input=program, text=True, check=True)
     subprocess.run([exe], check=True)

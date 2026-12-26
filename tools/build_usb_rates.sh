@@ -2,6 +2,7 @@
 # Build just the USB transport. Never install or replace a distribution module.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
+[[ $# == 0 || ( $# == 1 && $1 == --vht80 ) ]] || exit 2
 release=7.3.4-100.fc43.x86_64
 [[ $(uname -r) == "$release" ]]
 d=target/diagnostico
@@ -29,6 +30,9 @@ for name in fedora control; do
 done
 cmp "$out/fedora.text" "$out/control.text"
 git apply --whitespace=error --directory="$out" patches/rtw88-usb-awdl-rates.patch
+if [[ ${1:-} == --vht80 ]]; then
+    git apply --whitespace=error --directory="$out" patches/rtw88-usb-awdl-vht80.patch
+fi
 build
 modinfo -p "$ko" | grep -q '^awdl_rates:'
 echo "$PWD/$ko"
