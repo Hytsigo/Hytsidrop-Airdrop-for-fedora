@@ -5,9 +5,10 @@ import socket
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 
-from gi.repository import Gio, GLib, Gtk
+from gi.repository import Gio, GLib, Gtk, Pango
 
 BUS = "org.freedesktop.Notifications"
 OBJECT = "/org/freedesktop/Notifications"
@@ -17,18 +18,103 @@ def clean(s):
     return "".join(c for c in s if c.isprintable())
 
 
-def offer_details(label):
-    # Even a long, multi-file offer must leave both decision buttons visible.
-    scroll = Gtk.ScrolledWindow()
-    scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-    scroll.set_max_content_height(124)
-    scroll.set_propagate_natural_height(True)
-    label.set_line_wrap(True)
-    label.set_line_wrap_mode(2)
-    label.set_max_width_chars(42)
-    label.set_justify(Gtk.Justification.CENTER)
-    scroll.add(label)
-    return scroll
+@dataclass(frozen=True)
+class Offer:
+    sender: str
+    names: tuple[str, ...]
+    count: int
+    size: int
+
+    @classmethod
+    def parse(cls, data):
+        count, size = int(data["count"]), int(data["bytes"])
+        if count < 1 or size < 0 or not isinstance(data["names"], list):
+            raise ValueError("Solicitud incompleta")
+        names = tuple(clean(name) for name in data["names"][:min(4, count)])
+        return cls(clean(data["sender"]) or "Dispositivo cercano", names, count, size)
+
+    @property
+    def size_text(self):
+        if not self.size:
+            return ""
+        for unit, scale in (("GB", 10**9), ("MB", 10**6), ("kB", 1000)):
+            if self.size >= scale:
+                size = f"{self.size / scale:.2f}".replace(".", ",")
+                return f"{size} {unit}"
+        return f"{self.size} B"
+
+    @property
+    def summary(self):
+        count = "1 archivo" if self.count == 1 else f"{self.count} archivos"
+        return f"{count} · {self.size_text}" if self.size else count
+
+    def notification(self):
+        def short(value, limit):
+            if len(value) > limit:
+                value = value[:limit - 8] + "…" + value[-7:]
+            return GLib.markup_escape_text(value)
+
+        sender = short(self.sender, 32)
+        file = short(self.names[0], 32) if self.count == 1 and self.names else ""
+        detail = f"{file} · {self.size_text}" if file and self.size else file or self.summary
+        return f"{sender}\n{detail}\n<small>Clic para aceptar · Clic derecho para rechazar</small>"
+
+
+def offer_card(offer, respond, *, popup=False):
+    card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+    card.set_name("offer" if popup else "incoming")
+    head = Gtk.Box(spacing=12)
+    if popup:
+        icon = Gtk.Image.new_from_icon_name("hytsidrop", Gtk.IconSize.DIALOG)
+        icon.set_pixel_size(44)
+        head.add(icon)
+    text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+    sender = Gtk.Label(label=offer.sender, xalign=0)
+    sender.set_max_width_chars(28)
+    sender.set_ellipsize(Pango.EllipsizeMode.END)
+    sender.set_tooltip_text(offer.sender)
+    sender.get_style_context().add_class("heading")
+    text.add(sender)
+    description = Gtk.Label(label="Quiere enviarte " + offer.summary, xalign=0)
+    description.get_style_context().add_class("detail")
+    text.add(description)
+    head.pack_start(text, True, True, 0)
+    card.add(head)
+
+    if offer.names:
+        listing = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        listing.set_name("offer-files")
+        for name in offer.names:
+            line = Gtk.Box(spacing=9)
+            content_type, _ = Gio.content_type_guess(name, None)
+            image = Gtk.Image.new_from_gicon(Gio.content_type_get_symbolic_icon(content_type),
+                                            Gtk.IconSize.MENU)
+            line.add(image)
+            label = Gtk.Label(label=name, xalign=0)
+            label.set_max_width_chars(34)
+            label.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            label.set_tooltip_text(name)
+            line.pack_start(label, True, True, 0)
+            listing.add(line)
+        more = offer.count - len(offer.names)
+        if more:
+            extra = Gtk.Label(label=f"Y {more} más", xalign=0)
+            extra.get_style_context().add_class("detail")
+            listing.add(extra)
+        card.add(listing)
+
+    row = Gtk.Box(spacing=10, homogeneous=True)
+    for title, yes in [("Rechazar", False), ("Aceptar", True)]:
+        button = Gtk.Button(label=title)
+        if yes:
+            button.get_style_context().add_class("suggested-action")
+        else:
+            reject = button
+            reject.set_can_default(True)
+        button.connect("clicked", lambda _, answer=yes: respond(answer))
+        row.add(button)
+    card.add(row)
+    return card, reject
 
 
 class Approval:
@@ -40,24 +126,9 @@ class Approval:
         self.last_result = ""
         self.notice = None
         self.background_id = None
-        self.card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        self.card.set_name("incoming")
-        self.label = Gtk.Label()
-        self.card.add(offer_details(self.label))
-        row = Gtk.Box(spacing=10, homogeneous=True)
-        for title, yes in [("Rechazar", False), ("Aceptar", True)]:
-            b = Gtk.Button(label=title)
-            b.get_style_context().add_class(
-                "suggested-action" if yes else "destructive-action"
-            )
-            b.connect(
-                "clicked", lambda _, answer=yes: self.resolve(self.pending, answer)
-            )
-            row.add(b)
-        self.card.add(row)
-        self.card.show_all()
+        self.offer = None
+        self.card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.card.set_no_show_all(True)
-        self.card.hide()
         box.add(self.card)
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         self.bus.signal_subscribe(
@@ -84,25 +155,17 @@ class Approval:
                 conn.settimeout(2)
                 with conn.makefile("rb") as f:
                     data = json.loads(f.readline(16384))
-                sender = clean(data["sender"])
-                names = [clean(n) for n in data["names"]]
-                size = data["bytes"] / 1000000
-                count = int(data["count"])
-                text = f"{sender} · " + ("1 archivo" if count == 1 else f"Lote de {count} archivos")
-                if count > len(names):
-                    names.append(f"y {count - len(names)} más")
-                if size:
-                    text += f" · {size:.2f} MB"
-                GLib.idle_add(self.enqueue, conn, text, names, time.monotonic() + 59,
+                offer = Offer.parse(data)
+                GLib.idle_add(self.enqueue, conn, offer, time.monotonic() + 59,
                               priority=GLib.PRIORITY_HIGH)
             except (OSError, ValueError, KeyError, TypeError):
                 conn.close()
 
-    def enqueue(self, conn, text, names, deadline):
+    def enqueue(self, conn, offer, deadline):
         if len(self.queue) >= 16:
             conn.close()
             return False
-        self.queue.append((conn, text, names, deadline))
+        self.queue.append((conn, offer, deadline))
         self.show_next()
         return False
 
@@ -117,12 +180,12 @@ class Approval:
 
     def show_next(self):
         while self.queue and self.pending is None:
-            conn, text, names, deadline = self.queue.popleft()
+            conn, offer, deadline = self.queue.popleft()
             conn.setblocking(False)
             if time.monotonic() >= deadline or self.disconnected(conn):
                 conn.close()
                 continue
-            self.show(conn, text, names, deadline)
+            self.show(conn, offer, deadline)
 
     def cancel_all(self):
         while self.queue:
@@ -149,12 +212,13 @@ class Approval:
         dialog.set_name("hytsidrop")
         dialog.set_resizable(False)
         dialog.set_focus_on_map(False)
-        dialog.add_button("Rechazar", Gtk.ResponseType.REJECT)
-        button = dialog.add_button("Aceptar", Gtk.ResponseType.ACCEPT)
-        button.get_style_context().add_class("suggested-action")
-        dialog.set_default_response(Gtk.ResponseType.REJECT)
-        label = Gtk.Label(label=self.label.get_text(), margin=18)
-        dialog.get_content_area().add(offer_details(label))
+        dialog.set_default_size(390, -1)
+        dialog.get_style_context().add_class("offer-dialog")
+        dialog.set_titlebar(Gtk.HeaderBar(title="AirDrop", show_close_button=True))
+        card, reject = offer_card(self.offer, lambda yes: dialog.response(
+            Gtk.ResponseType.ACCEPT if yes else Gtk.ResponseType.REJECT), popup=True)
+        dialog.get_content_area().add(card)
+        dialog.set_default(reject)
         dialog.connect("response", lambda _, response:
                        self.resolve(conn, response == Gtk.ResponseType.ACCEPT))
         dialog.show_all()
@@ -164,27 +228,26 @@ class Approval:
             dialog, self.dialog = self.dialog, None
             dialog.destroy()
 
-    def show(self, conn, text, names, deadline):
+    def show(self, conn, offer, deadline):
         self.clear_background()
         self.pending = conn
         self.last_result = ""
-        self.label.set_text("Solicitud de AirDrop\n" + text + "\n" +
-                            "\n".join(n if len(n) <= 52 else n[:48] + "…" for n in names))
+        self.offer = offer
+        card, _ = offer_card(offer, lambda yes: self.resolve(conn, yes))
+        self.card.add(card)
+        card.show_all()
         self.card.show()
         self.show_dialog()
         self.timer = GLib.timeout_add(250, self.check_pending, conn, deadline)
-        body = (
-            GLib.markup_escape_text(text + "\n" + "".join(names[:1])[:36])
-            + "\nClic izquierdo · Aceptar\nClic derecho · Rechazar"
-        )
+        icon = Gtk.IconTheme.get_default().lookup_icon("hytsidrop", 48, 0)
         args = GLib.Variant(
             "(susssasa{sv}i)",
             (
                 "Hytsidrop",
                 0,
-                "hytsidrop",
-                "Solicitud de AirDrop",
-                body,
+                (icon.get_filename() if icon else None) or "hytsidrop",
+                "AirDrop",
+                offer.notification(),
                 ["accept", "Aceptar", "reject", "Rechazar"],
                 {"category": GLib.Variant("s", "hytsidrop.incoming"),
                  "urgency": GLib.Variant("y", 2)},
@@ -271,6 +334,9 @@ class Approval:
         self.hide_dialog()
         GLib.source_remove(self.timer)
         self.card.hide()
+        self.offer = None
+        for child in self.card.get_children():
+            child.destroy()
         if self.notice is not None:
             self.bus.call(
                 BUS,

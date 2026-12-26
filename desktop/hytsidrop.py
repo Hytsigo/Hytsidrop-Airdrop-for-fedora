@@ -139,6 +139,11 @@ class App(Gtk.Application):
         #hytsidrop .title { font-weight: bold; }
         #hytsidrop .panel, #hytsidrop #incoming { background: #222226; border: 1px solid #343438; border-radius: 14px; }
         #hytsidrop #incoming { padding: 14px; }
+        #hytsidrop.offer-dialog { background: #1c1c20; }
+        #hytsidrop.offer-dialog headerbar { background: #1c1c20; border: none; min-height: 38px; }
+        #hytsidrop #offer { padding: 6px 18px 18px; }
+        #hytsidrop #offer-files { background: #2c2c31; border-radius: 10px; padding: 11px 13px; }
+        #hytsidrop #offer-files image { color: #69adff; }
         #hytsidrop .heading { font-size: 16px; font-weight: bold; }
         #hytsidrop .detail { color: #b1b1ba; font-size: 12px; }
         #hytsidrop .badge { background: #29292e; border: 1px solid #414146; border-radius: 16px; padding: 3px 10px; color: #c4c4cc; font-size: 12px; font-weight: bold; }

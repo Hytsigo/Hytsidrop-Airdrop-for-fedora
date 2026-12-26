@@ -104,3 +104,44 @@ class PanelTest(unittest.TestCase):
         self.app.refresh()
         self.assertEqual(self.app.mode(), "internal")
         self.assertFalse(self.app.radios["usb"].get_sensitive())
+
+
+@unittest.skipUnless(panel, "needs GTK 3 bindings")
+class OfferTest(unittest.TestCase):
+    def test_single_escapes_markup_and_preserves_extension(self):
+        from approval import Offer
+        offer = Offer.parse(dict(sender="iPhone <1>\n", names=["A & B.mov"],
+                                 count=1, bytes=279394207))
+        self.assertEqual(offer.summary, "1 archivo · 279,39 MB")
+        lines = offer.notification().splitlines()
+        self.assertEqual(lines[0], "iPhone &lt;1&gt;")
+        self.assertEqual(lines[1], "A &amp; B.mov · 279,39 MB")
+        self.assertEqual(len(lines), 3)
+        long = Offer.parse(dict(sender="", names=["X" * 120 + ".mov"], count=1, bytes=0))
+        self.assertTrue(long.notification().splitlines()[1].endswith(".mov"))
+        self.assertEqual(long.summary, "1 archivo")
+
+    def test_multiple_counts_unlisted_files_and_unknown_size(self):
+        from approval import Offer
+        offer = Offer.parse(dict(sender="Otro", names=["a", "b", "c", "d"], count=12, bytes=0))
+        self.assertEqual(offer.summary, "12 archivos")
+        self.assertEqual(offer.notification().splitlines()[1], "12 archivos")
+        self.assertEqual(offer.count - len(offer.names), 8)
+
+    def test_invalid_request(self):
+        from approval import Offer
+        for count, size in [(0, 1), (1, -1)]:
+            with self.assertRaises(ValueError):
+                Offer.parse(dict(sender="test", names=[], count=count, bytes=size))
+
+    @unittest.skipUnless(panel and panel.Gtk.init_check()[0], "needs GTK display")
+    def test_offer_buttons_make_explicit_decisions(self):
+        from approval import Offer, offer_card
+        for popup in [False, True]:
+            answers = []
+            card, reject = offer_card(Offer("iPhone", ("Un vídeo.mov",), 1, 1200),
+                                      answers.append, popup=popup)
+            reject.clicked()
+            card.get_children()[-1].get_children()[1].clicked()
+            self.assertEqual(answers, [False, True])
+            card.destroy()
