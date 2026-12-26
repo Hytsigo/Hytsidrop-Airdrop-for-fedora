@@ -90,3 +90,13 @@ El emisor del PC registró HTTP 200 y el receptor del PC guardó el número de b
 En la ida, TCP confirmó 10,558 MB al primer segundo y 52,401 MB a los cinco segundos. Entre los segundos 5 y 26, 18 de 21 intervalos de un segundo alcanzaron 10 MB/s. El menor dio 9,956 MB/s y el mayor 11,373 MB/s. Esas muestras incluyen bytes de transporte TLS. No acreditan un mínimo continuo de 10 MB/s. En la vuelta faltó una serie equivalente por segundo.
 
 Al cerrar la sesión, filin contó 203 683 tramas QoS aceptadas, 399 con datos cortos, 2 566 llamadas con diez datagramas aceptados, cero descartes locales y cero pendientes. El controlador habilitó agregación en 203 681 descriptores. Los lotes de envío y los descriptores no demuestran cuántas tramas compartieron un agregado por aire. El tamaño de los lotes en el emisor del iPhone depende de iOS. Antes de modificar la recepción, medir por intervalo la entrada al monitor, el paso al TAP y los ACK TCP de retorno, conservando la configuración de salida como referencia.
+
+## Recepción con lotes de ocho del 26 de diciembre de 2026
+
+Con el iPhone 14 estándar, el perfil de ida y vuelta anterior y `--rx-batch8`, el registro confirmó el alta a las 18:49:02 de Bogotá. Entre las 18:50:50,767 y las 18:51:37,151 se guardó un vídeo de 279 394 207 bytes en 46,384 s, a 6,024 MB/s útiles. El SHA-256 coincide con la copia local de referencia. En la prueba de la tarde de igual tamaño se midieron 8,738 MB/s. Una observación por condición, a diferentes horas, no permite atribuir al cambio la caída del 31,1 %.
+
+En las 464 ventanas de 100 ms que cubren la carga (inicio relativo entre 128 800 y 175 100 ms inclusive), el monitor recibió 330 133 tramas en 83 476 lecturas exitosas, 3,95 por llamada, con un máximo de ocho. Los conteos incluyen tráfico ajeno. No hubo truncamientos, descartes de AF_PACKET ni errores o saturación de TAP. Se observaron 206 098 MPDU con carga TCP, 13 333 con el bit Retry. El caudal de transporte incluye TLS y retransmisiones y se redujo durante varios segundos cerca del final.
+
+Los 44 482 ACK TCP sin carga del retorno llegaron al socket de salida sin descartes locales. Se registraron 117 024 intentos con `would_block`, 42,633 s acumulados de espera por el socket y 2,644 s por disponibilidad AWDL. Las esperas se solapan con el avance de la recepción. El receptor siguió leyendo mientras esperaba para enviar. Queda por contrastar el retorno de ACK con y sin lotes bajo condiciones similares. La observación no demuestra pérdidas por aire ni identifica una causa única.
+
+La sesión cerró con restauración automática de USB rápida y la ruta por `wlo1`. Se mantiene desactivada por defecto la [variante de lectura](../crates/filin-rs/RX-METRICS.md#lectura-de-ráfagas-en-linux).
