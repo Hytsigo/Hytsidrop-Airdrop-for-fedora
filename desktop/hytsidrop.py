@@ -86,6 +86,47 @@ def status():
     return snapshot()["receiver_name"]
 
 
+def announced(state):
+    return bool(state.get("mdns_announced") and state.get("receiver_name"))
+
+
+def usb_profile_loaded():
+    return any(Path(path).exists() for path in (
+        "/sys/module/mac80211/parameters/awdl_rx_ack_queues",
+        "/sys/module/rtw88_core/parameters/awdl_ba_probe",
+        "/sys/module/rtw88_usb/parameters/awdl_rates",
+        "/sys/module/rtw88_usb/parameters/awdl_rx_urbs",
+    ))
+
+
+def stop_radio(mode):
+    # The blocking stop includes ExecStopPost (driver and network restoration).
+    subprocess.run(["systemctl", "--no-ask-password", "stop", unit(mode)], check=True)
+    if active() == mode:
+        raise RuntimeError("La radio sigue activa. Vuelve a intentar apagarla.")
+    if mode == "usb" and usb_profile_loaded():
+        raise RuntimeError("AirDrop se detuvo, pero sigue cargado el controlador USB especial. Revisa el Wi-Fi.")
+
+
+def start_radio(mode):
+    subprocess.run(["systemctl", "--no-ask-password", "start", unit(mode)], check=True)
+    # systemd can finish before the receiver has its address and mDNS record.
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        try:
+            state = snapshot()
+            if announced(state):
+                return state["receiver_name"]
+        except (OSError, ValueError, KeyError):
+            pass
+        time.sleep(0.5)
+    # Don't leave the performance profile loaded after an unsuccessful start.
+    if Meter(DOWNLOAD).read() is not None:
+        raise RuntimeError("Hay una recepción en curso. Apaga AirDrop cuando termine.")
+    stop_radio(mode)
+    raise RuntimeError("AirDrop no pudo anunciarse. Se desactivó la radio.")
+
+
 def radio_channel():
     try:
         with urlopen("http://127.0.0.1:9930/status", timeout=0.2) as response:
@@ -113,7 +154,8 @@ class App(Gtk.Application):
         self.busy = False
         self.send_error = ""
         self.running = None
-        self.first_open = True
+        self.ready = False
+        self.radio_error = ""
         self.last_contact = None
         self.discovery_until = 0
 
@@ -127,10 +169,6 @@ class App(Gtk.Application):
         self.approval.clear_background()
         self.approval.hide_dialog()
         self.window.present()
-        if self.first_open:
-            self.first_open = False
-            if not self.running and not self.busy and adapter("usb"):
-                self.enable()
 
     def build(self):
         w = self.window = Gtk.ApplicationWindow(application=self, title="Hytsidrop")
@@ -218,7 +256,7 @@ class App(Gtk.Application):
         self.power_handler = self.power.connect("state-set", self.toggle_receiver)
         icon = Gtk.Image.new_from_icon_name("hytsidrop", Gtk.IconSize.DIALOG)
         icon.set_pixel_size(44)
-        self.identity = row(hero, "Recibir por AirDrop", "Comprobando el receptor…", self.power, icon)
+        self.identity = row(hero, "AirDrop", "Comprobando el receptor…", self.power, icon)
         self.identity.set_ellipsize(Pango.EllipsizeMode.END)
         self.identity.set_lines(1)
         self.approval = Approval(self, box)
@@ -443,8 +481,14 @@ class App(Gtk.Application):
         mode = self.mode()
         available = bool(self.running) or bool(adapter(mode))
         if mode == "usb":
-            text = ("RTL8821CU · El Wi-Fi interno queda libre para Internet."
-                    if available else "Conecta el adaptador USB RTL8821CU.")
+            if not available:
+                text = "Conecta el adaptador USB RTL8821CU."
+            elif self.running and usb_profile_loaded():
+                text = "Perfil USB activo · Apaga AirDrop al terminar para restaurar los controladores de Fedora."
+            elif not self.running and (ROOT / "usb-ba").is_dir():
+                text = "El perfil rápido puede interrumpir el Wi-Fi unos segundos al encender y apagar AirDrop."
+            else:
+                text = "RTL8821CU · USB dedicada a AirDrop."
         elif not available:
             text = "Wi-Fi interno no disponible."
         elif self.running:
@@ -456,31 +500,31 @@ class App(Gtk.Application):
             self.power.set_active(bool(self.running))
             self.power.set_state(bool(self.running))
         self.power.set_sensitive(available and not self.busy)
-        self.power.set_tooltip_text("Desactivar la recepción" if self.running else "Activar la recepción")
+        self.power.set_tooltip_text("Apagar AirDrop" if self.running else "Encender AirDrop")
         for name, button in self.radios.items():
             button.set_sensitive(not self.busy and (not self.running or name == self.running))
             button.set_tooltip_text("Desactiva la recepción para cambiar de adaptador."
                                     if self.running and name != self.running else MODES[name])
-        self.transfer.set_sensitive(bool(self.running) and not self.busy)
+        self.transfer.set_sensitive(bool(self.running) and self.ready and not self.busy)
         self.tray_send.set_sensitive(self.transfer.get_sensitive())
         self.tray_exit.set_sensitive(not self.busy)
 
     def show_receiver(self, name=None, channel=None):
-        ready = name is not None and bool(self.running)
-        if ready:
+        self.ready = bool(name and self.running)
+        if self.ready:
             detail = f"Visible como {name}"
             status = "Activo"
         elif self.running:
             detail, status = "Iniciando la radio…", "Iniciando"
         else:
-            detail, status = "Activa la recepción para compartir", "Inactivo"
+            detail, status = "Enciende para enviar y recibir", "Inactivo"
         self.identity.set_text(detail)
         self.identity.set_tooltip_text(detail)
         self.indicator.set_text("●  " + status)
         style = self.indicator.get_style_context()
-        (style.add_class if ready else style.remove_class)("online")
-        self.badge.set_text(channel_label(channel) if ready else status)
-        if ready:
+        (style.add_class if self.ready else style.remove_class)("online")
+        self.badge.set_text(channel_label(channel) if self.ready else status)
+        if self.ready:
             # Keep the tray compact for long or multiline receiver names. The
             # full name is still available from the panel.
             tray_name = " ".join(name.split())
@@ -512,7 +556,7 @@ class App(Gtk.Application):
             if self.running:
                 try:
                     state = snapshot()
-                    self.show_receiver(state["receiver_name"], radio_channel())
+                    self.show_receiver(state["receiver_name"] if announced(state) else None, radio_channel())
                     label = ""
                     contact = (state["discover_count"], state["ask_count"])
                     if contact != self.last_contact:
@@ -536,19 +580,42 @@ class App(Gtk.Application):
                 label = ""
                 self.last_contact = None
                 self.discovery_until = 0
-            self.message(label)
+            self.message(self.radio_error or label)
             self.selected()
         return True
 
-    def task(self, label, work, done, *, sending=False):
+    def radio_tick(self, label, started):
+        elapsed = int(time.monotonic() - started)
+        clock = f"{elapsed // 60:02d}:{elapsed % 60:02d}"
+        self.badge.set_text(clock)
+        self.identity.set_text(label)
+        self.identity.set_tooltip_text(label)
+        self.tray_status.set_label(f"{label} · {clock}")
+        self.indicator.get_style_context().remove_class("online")
+        self.indicator.set_text("●  En curso")
+        return True
+
+    def task(self, label, work, done, *, sending=False, radio=False):
         if self.busy:
             return
         self.busy = True
         self.send_error = ""
-        self.message(label)
+        timer = None
+        if radio:
+            self.radio_error = ""
+            self.message("")
+            started = time.monotonic()
+            self.radio_tick(label, started)
+            timer = GLib.timeout_add(1000, self.radio_tick, label, started)
+        else:
+            self.message(label)
         self.selected()
 
         def finish(result, error):
+            if timer is not None:
+                GLib.source_remove(timer)
+                if error:
+                    self.radio_error = str(error)
             self.busy = False
             if sending:
                 self.send_watch = None
@@ -591,26 +658,13 @@ class App(Gtk.Application):
             if not yes:
                 return
 
-        def start():
-            import time
-
-            subprocess.run(
-                ["systemctl", "--no-ask-password", "start", unit(mode)], check=True
-            )
-            for _ in range(40):
-                try:
-                    return status()
-                except (OSError, ValueError, KeyError):
-                    time.sleep(0.5)
-            raise RuntimeError("No se inició el receptor. Comprueba el adaptador.")
-
         def done(name):
             if self.window.get_visible():
                 notify(f"{name} disponible · {MODES[mode]}")
             else:
                 self.approval.background()
 
-        self.task("Activando el receptor…", start, done)
+        self.task("Preparando AirDrop…", lambda: start_radio(mode), done, radio=True)
 
     def disable(self, exit_app=False):
         if self.busy:
@@ -624,20 +678,18 @@ class App(Gtk.Application):
         self.approval.cancel_all()
         self.approval.clear_background()
 
-        def stop():
-            if self.running:
-                subprocess.run(
-                    ["systemctl", "--no-ask-password", "stop", unit(self.running)],
-                    check=True,
-                )
+        mode = self.running
 
         def done(_):
             self.radios["usb"].set_active(True)
-            notify("Recepción desactivada")
+            notify("AirDrop desactivado")
             if exit_app:
                 self.quit()
 
-        self.task("Devolviendo la tarjeta al sistema…", stop, done)
+        if not mode:
+            done(None)
+            return
+        self.task("Restaurando el Wi-Fi…", lambda: stop_radio(mode), done, radio=True)
 
     def folder(self):
         subprocess.Popen(["xdg-open", DOWNLOAD])
@@ -645,7 +697,7 @@ class App(Gtk.Application):
     def choose_file(self):
         if self.busy:
             return
-        if not self.running:
+        if not self.ready:
             self.activate()
             return
         self.window.present()

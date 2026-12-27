@@ -1,6 +1,6 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# Hytsidrop · AirDrop para Fedora · v0.2.2
+# Hytsidrop · AirDrop para Fedora · v0.2.3
 
 Envía un archivo desde Fedora al iPhone y recibe fotos, vídeos y otros archivos desde el menú **Compartir → AirDrop** de iOS. Hytsidrop usa una conexión Wi-Fi directa mediante Apple Wireless Direct Link (AWDL), una ventana GTK 3 y un icono de bandeja.
 
@@ -82,7 +82,7 @@ bash tools/install-user.sh
 
 ### Abrir y actualizar Hytsidrop
 
-Tras cualquiera de las dos opciones, abre **Hytsidrop** en Aplicaciones o ejecuta el siguiente comando. Si la USB está conectada, el primer inicio intentará activarla.
+Tras cualquiera de las dos opciones, abre **Hytsidrop** en Aplicaciones o ejecuta el siguiente comando. Abrir el panel deja la radio en su estado actual.
 
 ```bash
 gtk-launch hytsidrop
@@ -96,7 +96,13 @@ La primera instalación usa los módulos de Fedora hasta que prepares los del ke
 
 ## Enviar y recibir
 
-Abre **Hytsidrop** desde el menú de aplicaciones o Wofi en modo `drun`. Si la USB está conectada, la primera apertura manual de la sesión intenta activarla. Si la conectas después, enciende **Recibir por AirDrop**. Para cambiar de adaptador, apaga primero ese interruptor. Al seleccionar **Wi-Fi interno** se pide confirmación antes de desconectar la red habitual.
+Abre **Hytsidrop** desde el menú de aplicaciones o Wofi en modo `drun`. El interruptor **AirDrop** controla tanto el envío como la recepción.
+
+1. Selecciona **USB externo** y enciende **AirDrop** cuando vayas a transferir archivos. Si usas **Wi-Fi interno**, se pide confirmación antes de desconectar esa tarjeta de la red habitual.
+2. Durante el encendido y el apagado, el panel y la bandeja muestran los minutos y segundos transcurridos. Espera a que aparezca **Activo**. El envío se habilita cuando el receptor anuncia su nombre. El registro del iPhone en el perfil bidireccional puede tardar algo más.
+3. Al terminar, apaga **AirDrop** o elige **Desactivar y salir** en la bandeja. Espera a que termine la restauración antes de retirar la USB o cambiar de adaptador. Cerrar solo la ventana mantiene la sesión activa en la bandeja.
+
+El perfil USB bidireccional carga sus módulos durante la sesión y recupera los de Fedora al apagarlo. Cada cambio puede interrumpir brevemente el Wi-Fi interno. Abrir el panel para cambiar el nombre o consultar los ajustes conserva el estado del interruptor.
 
 El panel muestra el nombre visible, el canal que comunica la radio y el estado del receptor. En la bandeja puedes consultar el estado, abrir la carpeta o iniciar un envío. Las capturas muestran datos simulados.
 

@@ -159,4 +159,4 @@ if ((set_name)); then
     /usr/bin/python3 -IB desktop/display_name.py --save "$name"
 fi
 echo 'Hytsidrop instalado. Ábrelo desde Aplicaciones o ejecuta gtk-launch hytsidrop.'
-echo 'Al abrirlo por primera vez intentará activar la USB si está conectada.'
+echo 'Selecciona el adaptador y enciende el interruptor AirDrop cuando quieras transferir archivos.'

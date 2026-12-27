@@ -43,7 +43,7 @@ class PanelTest(unittest.TestCase):
             setattr(cls, name, cls.enterClassContext(patch.object(panel, name)))
         cls.enterClassContext(patch.object(panel.App, "watch", return_value=None))
         cls.app = panel.App()
-        # Avoid the user's session bus name and do not call do_activate.
+        # Avoid the user's session bus name.
         cls.app.set_flags(panel.Gio.ApplicationFlags.NON_UNIQUE)
         cls.app.register()
         cls.app.build()
@@ -54,10 +54,66 @@ class PanelTest(unittest.TestCase):
     def setUp(self):
         self.active.return_value = "usb"
         self.adapter.return_value = "wltest"
-        self.snapshot.return_value = dict(receiver_name="Fedora", discover_count=0, ask_count=0)
+        self.snapshot.return_value = dict(receiver_name="Fedora", mdns_announced=True,
+                                          discover_count=0, ask_count=0)
         self.radio_channel.return_value = 149
         self.app.busy = False
+        self.app.radio_error = ""
         self.app.refresh()
+
+    def test_opening_and_reopening_never_starts_the_radio(self):
+        self.active.return_value = None
+        self.app.refresh()
+        with patch.object(self.app.window, "present"), patch.object(self.app, "enable") as enable:
+            self.app.do_activate()
+            self.app.do_activate()
+            self.app.refresh()
+            enable.assert_not_called()
+            self.assertFalse(self.app.power.get_active())
+            self.assertFalse(self.app.tray_send.get_sensitive())
+            self.app.power.set_active(True)
+            enable.assert_called_once_with()
+
+    def test_receiver_waits_for_announcement(self):
+        self.snapshot.return_value["mdns_announced"] = False
+        self.app.refresh()
+        self.assertFalse(self.app.transfer.get_sensitive())
+        self.assertFalse(self.app.tray_send.get_sensitive())
+        self.assertTrue(self.app.power.get_sensitive())
+        self.snapshot.return_value["mdns_announced"] = True
+        self.app.refresh()
+        self.assertTrue(self.app.transfer.get_sensitive())
+
+    def test_switch_timer_and_controls_during_start_and_stop(self):
+        self.active.return_value = None
+        self.app.refresh()
+        for requested, target in [(True, "usb"), (False, None)]:
+            with patch.object(panel, "start_radio", return_value="Fedora") as start, \
+                 patch.object(panel, "stop_radio") as stop, \
+                 patch.object(panel.Meter, "read", return_value=None), \
+                 patch.object(panel.threading, "Thread") as thread, \
+                 patch.object(panel.GLib, "timeout_add", return_value=55) as timer, \
+                 patch.object(panel.GLib, "source_remove") as remove, \
+                 patch.object(panel.GLib, "idle_add", side_effect=lambda f, *a: f(*a)):
+                self.app.power.set_active(requested)
+                self.assertTrue(self.app.busy)
+                self.assertFalse(self.app.power.get_sensitive())
+                self.assertFalse(self.app.transfer.get_sensitive())
+                self.assertEqual(self.app.badge.get_text(), "00:00")
+                interval, tick, label, started = timer.call_args.args
+                self.assertEqual(interval, 1000)
+                with patch.object(panel.time, "monotonic", return_value=started + 65.1):
+                    self.assertTrue(tick(label, started))
+                self.assertEqual(self.app.badge.get_text(), "01:05")
+                self.assertIn("01:05", self.app.tray_status.get_label())
+                self.active.return_value = target
+                thread.call_args.kwargs["target"]()
+                remove.assert_called_once_with(55)
+                (start if requested else stop).assert_called_once_with("usb")
+                self.assertFalse(self.app.busy)
+                self.assertEqual(self.app.power.get_active(), requested)
+                self.assertEqual(self.app.transfer.get_sensitive(), requested)
+                self.assertNotIn("01:05", self.app.tray_status.get_label())
 
     def test_live_channel_and_missing_status(self):
         self.assertEqual(self.app.badge.get_text(), "5 GHz · 149")
@@ -145,6 +201,42 @@ class PanelTest(unittest.TestCase):
         self.app.refresh()
         self.assertTrue(self.app.tray_send.get_sensitive())
         self.assertTrue(self.app.tray_exit.get_sensitive())
+
+
+@unittest.skipUnless(panel, "needs GTK 3 bindings")
+class RadioTest(unittest.TestCase):
+    def test_start_waits_for_mdns_after_systemd(self):
+        waiting = dict(mdns_announced=False, receiver_name="Fedora")
+        with patch.object(panel.subprocess, "run") as run, \
+             patch.object(panel.time, "sleep") as sleep, \
+             patch.object(panel, "snapshot", side_effect=[
+                 OSError(), waiting, dict(waiting, mdns_announced=True)]):
+            self.assertEqual(panel.start_radio("usb"), "Fedora")
+            self.assertEqual(sleep.call_count, 2)
+            run.assert_called_once_with(
+                ["systemctl", "--no-ask-password", "start", "hytsidrop@usb.service"], check=True)
+
+    def test_failed_start_unwinds_the_requested_profile(self):
+        for reading in (None, (.3, "30 %")):
+            with patch.object(panel.subprocess, "run"), \
+                 patch.object(panel, "stop_radio") as stop, \
+                 patch.object(panel.time, "monotonic", side_effect=[10, 31]), \
+                 patch.object(panel.Meter, "read", return_value=reading):
+                with self.assertRaises(RuntimeError):
+                    panel.start_radio("usb")
+                if reading:
+                    stop.assert_not_called()
+                else:
+                    stop.assert_called_once_with("usb")
+
+    def test_stop_reports_residual_driver(self):
+        with patch.object(panel.subprocess, "run") as run, \
+             patch.object(panel, "active", return_value=None), \
+             patch.object(panel, "usb_profile_loaded", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "controlador USB"):
+                panel.stop_radio("usb")
+            run.assert_called_once_with(
+                ["systemctl", "--no-ask-password", "stop", "hytsidrop@usb.service"], check=True)
 
 
 @unittest.skipUnless(panel, "needs GTK 3 bindings")

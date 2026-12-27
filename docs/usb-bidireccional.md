@@ -21,7 +21,7 @@ test -n "$pin" && sudo bash tools/install-usb-ba.sh "$pin"
 unset pin
 ```
 
-5. Abre Hytsidrop y selecciona la USB. Para la primera prueba, deja AirDrop abierto en el iPhone hasta que el registro indique «estación verificada y lista para ambos sentidos». La huella identifica el certificado observado durante la vinculación, sin verificar la cuenta de Apple. Se conserva de forma privada junto a la última dirección verificada en el equipo. Evita publicar esos datos.
+5. Abre Hytsidrop, selecciona la USB y enciende el interruptor **AirDrop**. Para la primera prueba, deja AirDrop abierto en el iPhone hasta que el registro indique «estación verificada y lista para ambos sentidos». La huella identifica el certificado observado durante la vinculación, sin verificar la cuenta de Apple. Se conserva de forma privada junto a la última dirección verificada en el equipo. Evita publicar esos datos.
 
 ## Configuración y comprobación
 
