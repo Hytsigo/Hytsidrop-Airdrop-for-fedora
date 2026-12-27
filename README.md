@@ -1,6 +1,6 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# Hytsidrop · AirDrop para Fedora · v0.2.1
+# Hytsidrop · AirDrop para Fedora · v0.2.2
 
 Envía un archivo desde Fedora al iPhone y recibe fotos, vídeos y otros archivos desde el menú **Compartir → AirDrop** de iOS. Hytsidrop usa una conexión Wi-Fi directa mediante Apple Wireless Direct Link (AWDL), una ventana GTK 3 y un icono de bandeja.
 
@@ -17,27 +17,78 @@ Envía un archivo desde Fedora al iPhone y recibe fotos, vídeos y otros archivo
 
 ## Instalación en Fedora 43
 
-Desde la cuenta que usará la aplicación, abre una terminal en la sesión gráfica. Esta selección de paquetes usa AppIndicator3. También se admite AyatanaAppIndicator3.
+Usa una terminal de tu sesión gráfica Wayland con la cuenta que recibirá los archivos. Si ya tienes el repositorio, entra en su carpeta. Para descargarlo por primera vez ejecuta estos comandos.
+
+```bash
+sudo dnf install git
+git clone https://github.com/Hytsigo/Hytsidrop-Airdrop-for-fedora.git
+cd Hytsidrop-Airdrop-for-fedora
+```
+
+Elige **una** de las dos opciones. Ambas instalan el mismo servicio de radio, la regla de polkit para tu cuenta, el receptor sin privilegios y el panel de escritorio. Revisa los scripts antes de conceder permisos de administrador.
+
+### Opción A · Instalación guiada
+
+```bash
+./install.sh
+```
+
+Ejecuta el [instalador](install.sh) **sin sudo**. Comprueba la sesión y los adaptadores, muestra los paquetes que faltan, pide confirmación y te permite escoger tu nombre de AirDrop. Pulsa Intro en el nombre para conservar el actual o usar **Hytsidrop** en una instalación nueva. El asistente utiliza sudo para DNF y la instalación de sistema. La primera compilación necesita acceso a Internet y puede tardar varios minutos.
+
+| Comando opcional | Para qué sirve |
+|---|---|
+| `./install.sh --check` | Revisa el equipo sin instalar ni pedir permisos. Devuelve 1 si faltan paquetes o hay algo que resolver antes de instalar. |
+| `./install.sh --name "Portátil de Ana"` | Elige el nombre desde la terminal. |
+| `./install.sh --yes` | Acepta la instalación y los paquetes que falten. Sudo puede pedir contraseña. |
+| `./install.sh --skip-deps` | Omite DNF si ya preparaste las dependencias, por ejemplo con AyatanaAppIndicator3. |
+| `./install.sh --help` | Muestra las opciones y sus combinaciones. |
+
+### Opción B · Instalación manual paso a paso
+
+**1. Instala las dependencias.** Esta selección usa AppIndicator3.
 
 ```bash
 sudo dnf install git rust cargo gcc make systemd polkit NetworkManager iw iproute \
-  bluez util-linux policycoreutils python3 python3-gobject python3-dbus \
+  bluez util-linux policycoreutils procps-ng gawk python3 python3-gobject python3-dbus \
   gtk3 libappindicator-gtk3 zenity libnotify xdg-utils desktop-file-utils
-
-git clone https://github.com/Hytsigo/Hytsidrop-Airdrop-for-fedora.git
-cd Hytsidrop-Airdrop-for-fedora
-cargo build --release --locked
 ```
 
-Comprueba que `echo "$WAYLAND_DISPLAY"` devuelve una pantalla como `wayland-0`. Revisa los instaladores [de sistema](tools/install-system.sh) y [de usuario](tools/install-user.sh). El primero instala los binarios, el servicio de radio privilegiado y una regla de polkit para la cuenta local activa. El receptor que escribe los archivos se ejecuta como usuario. El segundo instala la aplicación en tu directorio personal.
+**2. Comprueba la sesión y el adaptador.** La primera orden debe mostrar una pantalla como `wayland-0`. Se muestra el nombre de cada interfaz reconocida. Puedes conectar la USB dedicada después de instalar.
 
 ```bash
-sudo bash tools/install-system.sh "$WAYLAND_DISPLAY" Hytsidrop
+echo "$WAYLAND_DISPLAY"
+bash tools/adapter.sh usb || echo "USB RTL8821CU no detectada"
+bash tools/adapter.sh internal || echo "Interna RTL8821CE no detectada"
+```
+
+**3. Compila como usuario.**
+
+```bash
+cargo build --release --locked --target-dir target
+```
+
+**4. Instala el [servicio de sistema](tools/install-system.sh) y después el [panel de usuario](tools/install-user.sh).** Solo el primer comando requiere sudo.
+
+```bash
+sudo bash tools/install-system.sh "$WAYLAND_DISPLAY"
 bash tools/install-user.sh
+```
+
+**5. Opcionalmente, elige tu nombre.** También puedes [cambiarlo desde el panel](#cambiar-el-nombre-en-airdrop) en cualquier momento.
+
+```bash
+/usr/bin/python3 -IB desktop/display_name.py --save "Portátil de Ana"
+```
+
+### Abrir y actualizar Hytsidrop
+
+Tras cualquiera de las dos opciones, abre **Hytsidrop** en Aplicaciones o ejecuta el siguiente comando. Si la USB está conectada, el primer inicio intentará activarla.
+
+```bash
 gtk-launch hytsidrop
 ```
 
-El último argumento del primer comando define el nombre inicial en AirDrop. El instalador admite de 1 a 63 letras ASCII, números, guiones y guiones bajos. Después puedes [cambiar el nombre en el panel](#cambiar-el-nombre-en-airdrop). El instalador de sistema vuelve a escribir `/etc/hytsidrop.conf`. Guarda tus ajustes antes de reinstalar. Si cambia la pantalla Wayland, actualiza esa configuración con la radio detenida.
+Para actualizar, termina los envíos y selecciona **Desactivar y salir**. Desde la carpeta del repositorio en la rama `main`, ejecuta `git pull --ff-only` y repite la opción A o B con la misma cuenta. Se actualiza la pantalla Wayland en `/etc/hytsidrop.conf` y se conservan los ajustes adicionales, el nombre, las descargas y la vinculación existente. Omite el paso opcional del nombre si quieres mantenerlo.
 
 **Perfil USB predeterminado en equipos preparados.** La versión 0.2.0 da prioridad al [perfil bidireccional para la RTL8821CU](docs/usb-bidireccional.md) con registro automático del iPhone vinculado. Se mantiene durante la sesión USB, sin temporizador. Al activarlo o detenerlo se puede interrumpir brevemente el Wi-Fi del PC.
 

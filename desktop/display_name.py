@@ -49,3 +49,20 @@ def save(text):
     finally:
         Path(pending.name).unlink(missing_ok=True)
     return name
+
+
+if __name__ == "__main__":
+    import sys
+
+    args = sys.argv[1:]
+    try:
+        if args == ["--current"]:
+            print(current())
+        elif len(args) == 2 and args[0] == "--check":
+            validated(args[1])
+        elif len(args) == 2 and args[0] == "--save":
+            save(args[1])
+        else:
+            sys.exit("Uso: display_name.py --current | --check NOMBRE | --save NOMBRE")
+    except (ValueError, OSError) as error:
+        sys.exit(f"Nombre en AirDrop. {error}")

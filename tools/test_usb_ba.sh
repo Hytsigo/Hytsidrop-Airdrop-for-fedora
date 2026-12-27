@@ -13,7 +13,9 @@ for f in install-system.sh install-usb-ba.sh usb-ba-files.sh usb-ba-session.sh; 
 done
 cd "$tmp"
 export PATH="$tmp/bin:$PATH" SUDO_USER=test SUDO_UID=1001 INVOCATION_ID=test
-for cmd in restorecon systemctl tcpdump getent; do ln -s /usr/bin/true "bin/$cmd"; done
+for cmd in restorecon tcpdump getent; do ln -s /usr/bin/true "bin/$cmd"; done
+printf '#!/bin/bash\n[[ $1 != is-active ]]\n' > bin/systemctl
+chmod +x bin/systemctl
 printf '#!/bin/bash\necho 7.3.4-100.fc43.x86_64\n' > bin/uname
 printf '#!/bin/bash\necho Disabled\n' > bin/getenforce
 printf '#!/bin/bash\necho awdl_nonqos_no_ba:bool\n' > bin/modinfo

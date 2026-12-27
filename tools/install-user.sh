@@ -1,5 +1,11 @@
 #!/bin/bash
 set -eu
+cd -- "$(dirname -- "$(realpath -e -- "$0")")/.."
+((EUID != 0)) || { echo 'Instala el panel desde tu cuenta, sin sudo.' >&2; exit 1; }
+if systemctl --user is-active --quiet hytsidrop-ui.service; then
+    echo 'Elige «Desactivar y salir» antes de actualizar el panel.' >&2
+    exit 1
+fi
 dir="$HOME/.local/lib/hytsidrop"
 apps="$HOME/.local/share/applications"
 mkdir -p "$dir" "$apps" "$HOME/.local/bin" "$HOME/Descargas/Hytsidrop"
