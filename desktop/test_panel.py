@@ -67,6 +67,7 @@ class PanelTest(unittest.TestCase):
         self.assertTrue(self.app.power.get_active())
         self.assertTrue(self.app.transfer.get_sensitive())
         self.assertIn("Fedora", self.app.tray_status.get_label())
+        self.assertFalse(self.app.tray_status.get_sensitive())
         self.radio_channel.return_value = 0
         self.app.refresh()
         self.assertEqual(self.app.badge.get_text(), "AirDrop")
@@ -104,6 +105,20 @@ class PanelTest(unittest.TestCase):
         self.app.refresh()
         self.assertEqual(self.app.mode(), "internal")
         self.assertFalse(self.app.radios["usb"].get_sensitive())
+
+    def test_tray_reads_panel_state_and_does_not_enable_actions_while_busy(self):
+        name = "Equipo\n" + "A" * 40
+        self.app.show_receiver(name)
+        self.assertEqual(self.app.identity.get_text(), f"Visible como {name}")
+        self.assertEqual(self.app.tray_status.get_label(), "USB externo · Equipo " + "A" * 16 + "…")
+        self.app.busy = True
+        self.app.selected()
+        self.assertFalse(self.app.tray_send.get_sensitive())
+        self.assertFalse(self.app.tray_exit.get_sensitive())
+        self.app.busy = False
+        self.app.refresh()
+        self.assertTrue(self.app.tray_send.get_sensitive())
+        self.assertTrue(self.app.tray_exit.get_sensitive())
 
 
 @unittest.skipUnless(panel, "needs GTK 3 bindings")

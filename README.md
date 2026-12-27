@@ -66,7 +66,7 @@ El panel muestra el nombre visible, el canal que comunica la radio y el estado d
 
 **Preferir originales** está activo por defecto. Anuncia capacidades multimedia v3 para reducir conversiones de HEVC, HDR y HEIC. iOS decide qué recursos entrega. Para probar el modo compatible v1, desmarca la opción y vuelve a abrir AirDrop en el iPhone.
 
-Al cerrar la ventana con la radio activa, Hytsidrop permanece en la bandeja. Usa **Desactivar y salir** antes de desconectar la USB. Puedes incluir [las reglas de Sway](desktop/sway.conf) en tu configuración. Con Mako, añade una vez [estas reglas](desktop/mako.conf) y ejecuta `makoctl reload`. En las solicitudes de Hytsidrop el clic izquierdo acepta y el derecho rechaza.
+Al cerrar la ventana con la radio activa, Hytsidrop permanece en la bandeja. Pulsa su icono para ver el estado del receptor, abrir el panel o las descargas, o elegir **Enviar archivo…** con el receptor activo. Usa **Desactivar y salir** antes de desconectar la USB. Puedes incluir [las reglas de Sway](desktop/sway.conf) en tu configuración. Con Mako, añade una vez [estas reglas](desktop/mako.conf) y ejecuta `makoctl reload`. En las solicitudes de Hytsidrop el clic izquierdo acepta y el derecho rechaza.
 
 ## Diagnóstico
 
@@ -76,7 +76,7 @@ Al cerrar la ventana con la radio activa, Hytsidrop permanece en la bandeja. Usa
 | El iPhone no aparece | Mantén AirDrop abierto, comprueba que la visibilidad siga vigente y revisa Bluetooth y `ip link show awdl0`. |
 | Falta el aviso de aprobación | Verifica que la interfaz siga activa en la bandeja, la pantalla Wayland y el servidor de notificaciones. |
 | El envío parece detenerse | Revisa el registro de la aplicación. Un HTTP 200 de `/Ask` confirma la aceptación. El de `/Upload` confirma la carga completa. |
-| Empeora la recepción al activar Block Ack | Desmarca **USB · Block Ack experimental** y reactiva el adaptador al terminar la transferencia. |
+| Empeora la recepción al activar Block Ack | Desmarca **Block Ack experimental (USB)** y reactiva el adaptador al terminar la transferencia. |
 
 ```bash
 systemctl --user status hytsidrop-ui.service

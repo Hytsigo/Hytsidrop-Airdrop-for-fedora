@@ -26,6 +26,17 @@ ROOT = Path("/usr/local/libexec/hytsidrop")
 DOWNLOAD = Path.home() / "Descargas" / "Hytsidrop"
 COMPAT = Path.home() / ".config/hytsidrop/compatible"
 MODES = {"usb": "Externo · USB · RTL8821CU", "internal": "Interno · RTL8821CE"}
+TRAY_ADAPTERS = {"usb": "USB externo", "internal": "Wi-Fi interno"}
+
+
+def tray_action(label, icon, action):
+    # Waybar renders the exported DBusMenu, not this GTK widget tree or its
+    # CSS. ImageMenuItem is how the GTK exporter serializes action icons.
+    item = Gtk.ImageMenuItem.new_with_label(label)
+    item.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.MENU))
+    item.set_always_show_image(True)
+    item.connect("activate", lambda *_: action())
+    return item
 
 
 def adapter(mode):
@@ -263,37 +274,37 @@ class App(Gtk.Application):
             "hytsidrop", "hytsidrop", Indicator.IndicatorCategory.APPLICATION_STATUS
         )
         self.tray.set_title("Hytsidrop")
-        menu = Gtk.Menu()
-        self.tray_status = Gtk.MenuItem(label="Comprobando…")
-        self.tray_status.set_sensitive(False)
-        menu.append(self.tray_status)
-        menu.append(Gtk.SeparatorMenuItem())
-        for label, fn in [
-            ("Mostrar Hytsidrop", self.activate),
-            ("Enviar archivo…", self.choose_file),
-            ("Abrir carpeta", self.folder),
-            ("Desactivar y salir", lambda: self.disable(True)),
-        ]:
-            item = Gtk.MenuItem(label=label)
-            item.connect("activate", lambda _, action=fn: action())
-            menu.append(item)
-            if fn == self.choose_file:
-                self.tray_send = item
-        if (ROOT / "airdropd.sh").exists() and "HYTSIDROP_RX_AGGREGATION" in (
-            ROOT / "airdropd.sh"
-        ).read_text():
-            flag = COMPAT.with_name("block-ack")
-            test = Gtk.CheckMenuItem.new_with_label("USB · Block Ack experimental")
-            test.set_active(flag.exists())
-            test.connect("toggled", self.change_aggregation, flag)
-            menu.insert(test, 5)
-        menu.show_all()
-        self.menu = menu
-        self.tray.set_menu(menu)
+        self.build_tray_menu()
         self.tray.set_status(Indicator.IndicatorStatus.ACTIVE)
         box.show_all()
         bar.show_all()
         threading.Thread(target=self.watch, daemon=True).start()
+
+    def build_tray_menu(self):
+        menu = Gtk.Menu()
+        menu.append(tray_action("Abrir Hytsidrop", "hytsidrop", self.activate))
+        self.tray_status = Gtk.MenuItem(label="Comprobando el receptor…")
+        self.tray_status.set_sensitive(False)
+        menu.append(self.tray_status)
+        menu.append(Gtk.SeparatorMenuItem())
+        self.tray_send = tray_action("Enviar archivo…", "document-send-symbolic", self.choose_file)
+        menu.append(self.tray_send)
+        menu.append(tray_action("Abrir descargas", "folder-download-symbolic", self.folder))
+        if (ROOT / "airdropd.sh").exists() and "HYTSIDROP_RX_AGGREGATION" in (
+            ROOT / "airdropd.sh"
+        ).read_text():
+            flag = COMPAT.with_name("block-ack")
+            test = Gtk.CheckMenuItem.new_with_label("Block Ack experimental (USB)")
+            test.set_active(flag.exists())
+            test.connect("toggled", self.change_aggregation, flag)
+            menu.append(Gtk.SeparatorMenuItem())
+            menu.append(test)
+        menu.append(Gtk.SeparatorMenuItem())
+        self.tray_exit = tray_action("Desactivar y salir", "application-exit-symbolic", lambda: self.disable(True))
+        menu.append(self.tray_exit)
+        menu.show_all()
+        self.menu = menu
+        self.tray.set_menu(menu)
 
     def change_aggregation(self, button, flag):
         try:
@@ -392,6 +403,7 @@ class App(Gtk.Application):
                                     if self.running and name != self.running else MODES[name])
         self.transfer.set_sensitive(bool(self.running) and not self.busy)
         self.tray_send.set_sensitive(self.transfer.get_sensitive())
+        self.tray_exit.set_sensitive(not self.busy)
 
     def show_receiver(self, name=None, channel=None):
         ready = name is not None and bool(self.running)
@@ -408,7 +420,20 @@ class App(Gtk.Application):
         style = self.indicator.get_style_context()
         (style.add_class if ready else style.remove_class)("online")
         self.badge.set_text(channel_label(channel) if ready else status)
-        self.tray_status.set_label(f"AirDrop · {status}" + (f" · {name}" if ready else ""))
+        if ready:
+            # Keep the tray compact for long or multiline receiver names. The
+            # full name is still available from the panel.
+            tray_name = " ".join(name.split())
+            if len(tray_name) > 24:
+                tray_name = tray_name[:23] + "…"
+            tray_detail = TRAY_ADAPTERS[self.running]
+            if tray_name:
+                tray_detail += f" · {tray_name}"
+        elif self.running:
+            tray_detail = "Preparando la recepción…"
+        else:
+            tray_detail = "Recepción desactivada"
+        self.tray_status.set_label(tray_detail)
 
     def refresh(self):
         if not self.busy:
