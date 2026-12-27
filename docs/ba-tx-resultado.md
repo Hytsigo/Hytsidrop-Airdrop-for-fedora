@@ -100,3 +100,20 @@ En las 464 ventanas de 100 ms que cubren la carga (inicio relativo entre 128 800
 Los 44 482 ACK TCP sin carga del retorno llegaron al socket de salida sin descartes locales. Se registraron 117 024 intentos con `would_block`, 42,633 s acumulados de espera por el socket y 2,644 s por disponibilidad AWDL. Las esperas se solapan con el avance de la recepción. El receptor siguió leyendo mientras esperaba para enviar. Queda por contrastar el retorno de ACK con y sin lotes bajo condiciones similares. La observación no demuestra pérdidas por aire ni identifica una causa única.
 
 La sesión cerró con restauración automática de USB rápida y la ruta por `wlo1`. Se mantiene desactivada por defecto la [variante de lectura](../crates/filin-rs/RX-METRICS.md#lectura-de-ráfagas-en-linux).
+
+## Siguiente prueba de recepción: búfer de retorno
+
+El [perfil USB](../tools/usb-rtl8821cu.conf) ya pide `POLLOUT` para el retorno y arranca con `SO_SNDBUF` corto (64 KiB efectivos esperados). `--rx-ack-buffer` reutiliza la ampliación existente de `filin` (256 KiB solicitados, 512 KiB efectivos esperados) solo en el proceso temporal. No cambia las tramas, la decisión AWDL, el orden de entrega a `AF_PACKET`, los reintentos ni impone un límite de velocidad. El búfer es compartido por las tramas del monitor: más espacio puede suavizar la contrapresión de una ráfaga de ACK o desplazar la espera a la cola del kernel, aumentar la latencia de emisión y afectar también al tráfico de control.
+
+1. Compilar `cargo build --offline --release -p filin-rs`. En `check` y `run`, conservar los parámetros y el binario de la prueba anterior. Para aislar una variable, usar este control A:
+
+   ```bash
+   flags=(--from-fast --rtw88-probe --ht40-mcs7 --usb-release --ba-batch10 --ba-window --ba-start --rx-batch8 --manual)
+   bash tools/ensayo_ba.sh check "${flags[@]}"
+   ```
+
+   Para B, añadir `--rx-ack-buffer` al final de `flags` y repetir `check`. Pasar `"${flags[@]}"` después del pin en el `run` documentado arriba (`RuntimeMaxSec=12min`). La opción exige `--manual`. Probar solo iPhone → PC, después de **ALTA OK**. Omitir la opción vuelve al control; la restauración comprueba que la variable temporal no sigue en filin.
+2. Verificar `monitor AF_PACKET SO_SNDBUF` en el journal. Registrar `effective_bytes`: se esperan 65 536 en A al arrancar y 524 288 en B. La variable verificada por el script solo confirma la selección; si el kernel no aplica un búfer mayor, B no valida la hipótesis. Mantener el mismo archivo, iPhone, posición, canal, perfil y tiempo de reposo entre muestras; hacer A/B/A y repetir alternadamente si hay señal de mejora.
+3. Medir bytes guardados, SHA-256 y duración de la carga. En la ventana de cada carga comparar `return_send_error_classes.would_block / return_injected`, `return_hold_time_by_cause` (tiempo y distribución), `return_dropped`, pérdidas del monitor/TAP y Retry. Revisar los huecos de recepción y de guardado; que baje `would_block` no prueba menor latencia ni mayor caudal. Confirmar restauración como en el ensayo anterior.
+
+En un espacio de red privado con un par veth y un drenaje deliberadamente lento, se verificaron 2048 datagramas sintéticos de 116 bytes, íntegros y en orden en cada brazo. Con 64 → 512 → 64 KiB efectivos hubo 55 → 27 → 55 `EAGAIN`. Esto comprueba la respuesta local de AF_PACKET bajo contrapresión y no predice el resultado por AWDL. La recepción física queda pendiente.

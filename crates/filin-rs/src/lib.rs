@@ -6645,7 +6645,12 @@ pub mod runtime {
             })?;
         }
         let buffer_mode = std::env::var("HYTSIDROP_TX_SNDBUF_EXPERIMENT").ok();
-        let packet = open_monitor_packet(&config.monitor_iface, buffer_mode.as_deref())
+        // The receive trial reuses the verified grow-only mode even when the
+        // installed USB profile starts with a short buffer.
+        let ack_buffer = std::env::var_os("HYTSIDROP_RX_ACK_BUFFER_EXPERIMENT").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        let buffer_mode = if ack_buffer { Some("1") } else { buffer_mode.as_deref() };
+        let packet = open_monitor_packet(&config.monitor_iface, buffer_mode)
             .map_err(|_| Error::Packet)?;
         let pcap = config
             .pcap_path

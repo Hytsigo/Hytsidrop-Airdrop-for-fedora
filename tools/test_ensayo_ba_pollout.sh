@@ -77,3 +77,12 @@ reject 'Opción repetida: --rx-batch8' check --rx-batch8 --rx-batch8
 [[ $control != *"$rx_var"* ]]
 [[ $(render_override 0 0 0 0 0 0 1) == "$control"$'\n'"Environment=$rx_var=1" ]]
 echo 'OK: selección independiente de lotes de recepción'
+reject 'requiere --manual' check --rx-ack-buffer
+reject 'Opción repetida: --rx-ack-buffer' check --manual --rx-ack-buffer --rx-ack-buffer
+[[ $(main check --manual --rx-ack-buffer) == 'preflight: 0/0/0' ]]
+[[ $(main run 1000 "$pin" --rx-batch8 --rx-ack-buffer --manual) == 'preflight: 0/0/0' ]]
+[[ $control != *"$rx_ack_buffer_var"* ]]
+[[ $(render_override 0 0 0 0 0 0 1 1) == "$control"$'\n'"Environment=$rx_var=1"$'\n'"Environment=$rx_ack_buffer_var=1" ]]
+flag_env_ok 1 "$rx_ack_buffer_var=1" "$rx_ack_buffer_var"
+if flag_env_ok 0 "$rx_ack_buffer_var=1" "$rx_ack_buffer_var"; then die 'La verificación de rollback aceptó la variante de retorno'; fi
+echo 'OK: búfer del retorno optativo, independiente de RX batch8'
