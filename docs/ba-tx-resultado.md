@@ -117,3 +117,22 @@ El [perfil USB](../tools/usb-rtl8821cu.conf) ya pide `POLLOUT` para el retorno y
 3. Medir bytes guardados, SHA-256 y duración de la carga. En la ventana de cada carga comparar `return_send_error_classes.would_block / return_injected`, `return_hold_time_by_cause` (tiempo y distribución), `return_dropped`, pérdidas del monitor/TAP y Retry. Revisar los huecos de recepción y de guardado; que baje `would_block` no prueba menor latencia ni mayor caudal. Confirmar restauración como en el ensayo anterior.
 
 En un espacio de red privado con un par veth y un drenaje deliberadamente lento, se verificaron 2048 datagramas sintéticos de 116 bytes, íntegros y en orden en cada brazo. Con 64 → 512 → 64 KiB efectivos hubo 55 → 27 → 55 `EAGAIN`. Esto comprueba la respuesta local de AF_PACKET bajo contrapresión y no predice el resultado por AWDL. La recepción física queda pendiente.
+
+## Recepción con el búfer ampliado del 26 de diciembre de 2026
+
+El iPhone 14 estándar envió el mismo vídeo con `--rx-batch8 --rx-ack-buffer`. El journal confirmó `effective_bytes=Some(524288)` al arrancar y el alta a las 22:03:23 (Bogotá). Entre las 22:04:43,918 y las 22:05:16,585 el PC guardó 279 394 207 bytes en 32,666 s. El SHA-256 coincide con el original y la recepción anterior.
+
+| Métrica | 64 KiB, 18:50 | 512 KiB, 22:04 |
+|---|---:|---:|
+| Media útil (MB/s) | 6,024 | 8,553 |
+| Duración (s) | 46,384 | 32,666 |
+| ACK TCP sin datos | 44 482 | 36 875 |
+| Intentos con `would_block` por trama de retorno inyectada | 2,631 | 1,631 |
+| Espera acumulada del socket (s) | 42,633 | 21,270 |
+| Espera acumulada por disponibilidad AWDL (s) | 2,644 | 1,779 |
+| Retención máxima del retorno (ms) | 166,768 | 503,444 |
+| MPDU entrantes con bit Retry (%) | 6,47 | 2,38 |
+
+En las 326 ventanas de 100 ms entre 105 500 y 138 000 ms relativos, inclusive, se registraron 60 140 intentos bloqueados y cero descartes del monitor o del retorno, sin errores ni saturación de TAP. Las esperas se solapan con la recepción. Alrededor de los segundos 12 y 27 se frenó la entrada de datos durante cerca de un segundo. Al liberarse el retorno se leyeron 234 y 295 ACK de TAP en ventanas individuales. El RTL8821CU registró dos avisos de informes TX ausentes del firmware a las 22:04:55,602 y 22:05:10,602. La coincidencia temporal no demuestra que el firmware causara las pausas.
+
+El archivo llegó 13,718 s antes. Hay una sola pasada por configuración en sesiones distintas, y también cambió la proporción de reintentos observados. Para aislar el efecto del búfer, repetir con 64 KiB en las mismas condiciones y correlacionar las retenciones con las purgas de informes del controlador. La mejor recepción anterior con BA sin lotes de lectura fue de 8,738 MB/s.
