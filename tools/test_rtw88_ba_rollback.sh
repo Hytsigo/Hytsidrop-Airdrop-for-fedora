@@ -18,6 +18,8 @@ insmod() {
         if [[ ${expected_mode:-} ]]; then
             if [[ $expected_sgi ]]; then
                 [[ $# == 6 && $6 == "awdl_ba_sgi40=$expected_sgi" ]] || return 1
+            elif [[ $expected_rx ]]; then
+                [[ $# == 6 && $6 == "awdl_rx_ack_release=$expected_rx" ]] || return 1
             else
                 [[ $# == 5 ]] || return 1
             fi
@@ -57,19 +59,20 @@ assert_stock() {
     [[ -z $active_ht40 ]]
 }
 
-for profile in 0 1 control release control0 control1 release0 release1; do
-    expected_sgi=""
+for profile in 0 1 control release control0 control1 release0 release1 ack0 ack1; do
+    expected_sgi="" expected_rx=""
     expected_mode='' expected_release=0 expected_ht40=1
     case "$profile" in
         0|1) expected_ht40=$profile ;;
         control?|release?) expected_mode=${profile%?} expected_sgi=${profile: -1}
             if [[ $expected_mode == release ]]; then expected_release=1; fi ;;
+        ack?) expected_mode=release expected_release=1 expected_rx=${profile: -1} ;;
         control) expected_mode=control ;;
         release) expected_mode=release expected_release=1 ;;
     esac
     for ((i=1; i<=${#rtw_probe_stack[@]}+1; i++)); do
         loaded=([mac80211]=probe) unloaded=() attempt=0 fail_at=$i expected=()
-        if load_rtw_probe /mock "$expected_ht40" "$expected_mode" "$expected_sgi"; then
+        if load_rtw_probe /mock "$expected_ht40" "$expected_mode" "$expected_sgi" "$expected_rx"; then
             [[ $i == $((${#rtw_probe_stack[@]}+1)) && $active_ht40 == "$expected_ht40" ]]
         else
             [[ $i -le ${#rtw_probe_stack[@]} && $attempt == "$i" ]]
@@ -80,6 +83,16 @@ for profile in 0 1 control release control0 control1 release0 release1; do
         assert_stock
     done
 done
+
+attempt=0
+reject_load() {
+    if load_rtw_probe /mock 1 "$@"; then die 'Se aceptó un perfil de ACK inválido'; fi
+    [[ $attempt == 0 ]]
+}
+reject_load control "" 1
+reject_load release 1 0
+reject_load release 0 1
+reject_load release "" 2
 
 expected_mode=''
 # If an unload fails midway, keep the experimental stack and allow retry.

@@ -36,7 +36,7 @@ route_ok() { return 0; }
 idle() { return 0; }
 journalctl() { echo 'pair window true HT40 single-frame ACK true HT40 retain pair true'; }
 
-for guard in "$params/ibss_sta_register" "$params/ibss_tx_ba" "$rtw_param" "$rtw_release_param" "$override"; do
+for guard in "$params/ibss_sta_register" "$params/ibss_tx_ba" "$rtw_param" "$rtw_release_param" "$rtw_rx_param" "$override"; do
     mkdir -p "$(dirname "$guard")"
     touch "$guard"
     if (finish_fast) 2>/dev/null; then die "Se permitió arrancar con $guard"; fi

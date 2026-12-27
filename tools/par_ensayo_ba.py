@@ -267,7 +267,121 @@ def alta_request(pin, retry, sample_pin=None):
     return f"{'reintentar' if retry else 'enviar'} {pin} {digest}".encode("ascii")
 
 
-def serve_alta(invocation, uid, selection, sample_pin=None, manual=False):
+def ss_endpoint(text, *, local=False):
+    # iproute2 may place the scope inside or outside the IPv6 brackets.
+    scope = r"(?:\[([0-9a-fA-F:]+)%awdl0\]|\[([0-9a-fA-F:]+)\]%awdl0)"
+    match = re.fullmatch(scope + r":(\d+)", text)
+    if match:
+        return endpoint(match[1] or match[2], int(match[3]))
+    if not local:
+        match = re.fullmatch(r"\[([0-9a-fA-F:]+)\]:(\d+)", text)
+        if match:
+            return endpoint(match[1], int(match[2]))
+    raise ValueError("socket fuera de awdl0")
+
+
+def rx_flow(output, peer):
+    """Select one established inbound transfer, excluding short discovery sessions."""
+    matches = []
+    for line in output.splitlines():
+        parts = line.split()
+        count = re.search(r"\bbytes_received:(\d+)\b", line)
+        if len(parts) < 4 or not count or int(count[1]) < 65536:
+            continue
+        try:
+            # ss state established omits the state column.
+            local, service = ss_endpoint(parts[2], local=True)
+            remote, port = ss_endpoint(parts[3])
+        except ValueError:
+            continue
+        if service == 8771 and remote == peer and local != peer:
+            matches.append((local, port))
+    return matches[0] if len(matches) == 1 else None
+
+
+class ReportProbe:
+    """Sample the USB report queue without reading packet contents."""
+
+    fields = ("phy_report_depth", "phy_report_purges", "phy_report_collisions",
+              "rx_ack_matched", "rx_ack_skip_owner", "rx_ack_skip_feedback",
+              "rx_ack_selected", "rx_ack_usb_ok", "rx_ack_usb_err", "rx_ack_usb_submit_err",
+              "rx_ack_sock_truesize",
+              "rx_ack_report_queued", "rx_ack_report_c2h", "rx_ack_report_purged",
+              "rx_ack_last_purge_ns")
+
+    def __init__(self, phy):
+        if not re.fullmatch(r"phy[0-9]+", phy):
+            raise ValueError("PHY de la sonda inválido")
+        self.path = Path("/sys/kernel/debug/ieee80211") / phy / "rtw88_awdl_ba_tx"
+        self.flow_path = self.path.with_name("rtw88_awdl_rx_ack_flow")
+        self.active = None
+        self.next_flow = 0
+        self.next_sample = 0
+        self.rows = []
+
+    def update_flow(self, now, selection):
+        if now < self.next_flow:
+            return
+        self.next_flow = now + 0.2
+        peer, _ = endpoint(selection["address"], selection["port"])
+        output = subprocess.check_output(
+            ["ss", "-Htin6O", "state", "established", "( sport = :8771 )"],
+            text=True, timeout=0.5)
+        flow = rx_flow(output, peer)
+        if self.active != flow:
+            self.disarm()
+        if flow is None:
+            return
+        identity = interface_identity()
+        mon = identity["links"]["mon0"]
+        binding = Path("/sys/module/mac80211/parameters/ibss_tx_ba").read_text().strip()
+        expected = f'{self.path.parent.name}/awdlibss0/{selection["mac"]}/3/00:25:00:ff:94:73'
+        if (identity != selection["identity"] or Path(identity["phy"]).name != self.path.parent.name
+                or binding != expected or not valid_mac(selection["mac"], mon["mac"])):
+            self.disarm()
+            raise ValueError("identidad de retorno distinta")
+        if self.active == flow:
+            return
+        addr, port = flow
+        record = f'{mon["index"]} {mon["mac"]} {selection["mac"]} {addr} {peer} {port}\n'
+        self.flow_path.write_text(record, encoding="ascii")
+        self.active = flow
+        print(f"RX rtw88: flujo de retorno activo mono_ms={int(time.monotonic() * 1000)}", flush=True)
+
+    def disarm(self):
+        if self.active is not None:
+            self.flow_path.write_text("off\n", encoding="ascii")
+            self.active = None
+            print(f"RX rtw88: flujo de retorno desactivado mono_ms={int(time.monotonic() * 1000)}", flush=True)
+
+    def sample(self, now):
+        if now < self.next_sample:
+            return
+        self.next_sample = now + 0.1
+        counters = {}
+        with self.path.open(encoding="ascii") as stream:
+            for line in stream:
+                key, _, value = line.strip().partition(" ")
+                if key in self.fields:
+                    if key in counters or not value.isdecimal():
+                        raise ValueError("contador de sonda inválido")
+                    counters[key] = int(value)
+        if len(counters) != len(self.fields):
+            raise ValueError("sonda incompleta")
+        self.rows.append([int(now * 1000), *(counters[k] for k in self.fields)])
+        if len(self.rows) >= 10:
+            self.flush()
+
+    def flush(self):
+        if self.rows:
+            print("RX rtw88:", json.dumps({"fields": ["mono_ms", *self.fields],
+                                           "samples": self.rows}), flush=True)
+            self.rows.clear()
+
+
+def serve_alta(invocation, uid, selection, sample_pin=None, manual=False, probe=None):
+    if probe is not None and not manual:
+        raise ValueError("sonda de retorno solo en modo manual")
     pin = pin_format(selection["pin"])
     ep = endpoint(selection["address"], selection["port"])
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server:
@@ -279,10 +393,23 @@ def serve_alta(invocation, uid, selection, sample_pin=None, manual=False):
               "ALTA OK: estación IBSS registrada. Ya puedes ejecutar enviar.", flush=True)
         retry = False
         while (remaining := deadline - time.monotonic()) > 0:
-            server.settimeout(remaining)
+            if probe is not None:
+                try:
+                    now = time.monotonic()
+                    probe.sample(now)
+                    probe.update_flow(now, selection)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    # Measurement failure must not cut short a live upload.
+                    probe.flush()
+                    probe.disarm()
+                    print("RX rtw88: sonda interrumpida", file=sys.stderr, flush=True)
+                    probe = None
+            server.settimeout(min(remaining, 0.1) if probe is not None else remaining)
             try:
                 conn, _ = server.accept()
             except TimeoutError:
+                if probe is not None:
+                    continue
                 break
             with conn:
                 if uid_of(conn) != uid:
@@ -339,6 +466,9 @@ def serve_alta(invocation, uid, selection, sample_pin=None, manual=False):
                     if retry:
                         print(f"Reintento BA no autorizado: {exc}", file=sys.stderr, flush=True)
                     break
+        if probe is not None:
+            probe.flush()
+            probe.disarm()
         # Conservar la ventana original de transferencia/restauración del servicio.
         time.sleep(max(0, deadline - time.monotonic()))
 
@@ -502,6 +632,7 @@ def main():
     alta.add_argument("invocation")
     alta.add_argument("uid", type=int)
     alta.add_argument("selection", type=Path)
+    alta.add_argument("--rx-probe-phy")
     profile = alta.add_mutually_exclusive_group()
     profile.add_argument('--video-sha256', type=pin_format)
     profile.add_argument('--manual', action='store_true')
@@ -518,7 +649,15 @@ def main():
         elif args.mode == "servir-alta":
             if os.geteuid() != 0 or args.uid <= 0:
                 raise ValueError("se requiere un servicio root y un UID local no root")
-            serve_alta(args.invocation, args.uid, json.loads(args.selection.read_text()), args.video_sha256, args.manual)
+            probe = ReportProbe(args.rx_probe_phy) if args.rx_probe_phy is not None else None
+            try:
+                if probe is not None:
+                    probe.sample(time.monotonic())  # Require all counters before announcing ALTA OK.
+                serve_alta(args.invocation, args.uid, json.loads(args.selection.read_text()),
+                           args.video_sha256, args.manual, probe)
+            finally:
+                if probe is not None:
+                    probe.disarm()
         else:
             if os.geteuid() != 0 or args.uid <= 0:
                 raise ValueError("se requiere un servicio root y un UID local no root")

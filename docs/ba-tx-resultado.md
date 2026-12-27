@@ -136,3 +136,22 @@ El iPhone 14 estándar envió el mismo vídeo con `--rx-batch8 --rx-ack-buffer`.
 En las 326 ventanas de 100 ms entre 105 500 y 138 000 ms relativos, inclusive, se registraron 60 140 intentos bloqueados y cero descartes del monitor o del retorno, sin errores ni saturación de TAP. Las esperas se solapan con la recepción. Alrededor de los segundos 12 y 27 se frenó la entrada de datos durante cerca de un segundo. Al liberarse el retorno se leyeron 234 y 295 ACK de TAP en ventanas individuales. El RTL8821CU registró dos avisos de informes TX ausentes del firmware a las 22:04:55,602 y 22:05:10,602. La coincidencia temporal no demuestra que el firmware causara las pausas.
 
 El archivo llegó 13,718 s antes. Hay una sola pasada por configuración en sesiones distintas, y también cambió la proporción de reintentos observados. Para aislar el efecto del búfer, repetir con 64 KiB en las mismas condiciones y correlacionar las retenciones con las purgas de informes del controlador. La mejor recepción anterior con BA sin lotes de lectura fue de 8,738 MB/s.
+
+## Ensayo de recepción con liberación de ACK al completar USB
+
+El [parche de rtw88](rtw88-rx-ack.md) permite comparar dos modos con los mismos módulos. A conserva la espera del informe del firmware. B libera la memoria de cada ACK TCP elegible al finalizar la operación USB. La variante no cambia la cantidad de ACK que genera TCP ni fija un límite de velocidad.
+
+Tras compilar el parche y con la USB rápida en reposo, usar la secuencia de selección y restauración del ensayo manual de arriba. Mantener `RuntimeMaxSec=12min` y pasar los mismos argumentos a `check` y a `run` después del pin. El preflight con `--from-fast` requiere permisos de operador.
+
+```bash
+flags=(--from-fast --rtw88-probe --ht40-mcs7 --usb-release --ba-batch10
+       --ba-window --ba-start --manual --rx-batch8 --rx-ack-buffer)
+modo=--rx-ack-control
+sudo /usr/bin/bash tools/ensayo_ba.sh check "${flags[@]}" "$modo"
+```
+
+1. Hacer A, luego B con `modo=--rx-ack-release`, y repetir A. Esperar la restauración y volver a verificar el iPhone en cada sesión. Omitir ambos modos selecciona el controlador USB anterior. El script rechaza combinar estos modos entre sí o con SGI.
+2. Confirmar `awdl_rx_ack_release=N` en A o `Y` en B, el mismo búfer efectivo de 524 288 bytes y **ALTA OK**. Recibir el vídeo de 279 394 207 bytes desde el iPhone 14 estándar. El ensayo no inicia envíos. Conservar la posición del teléfono y verificar el SHA-256, los bytes guardados y el tiempo de recepción completo, incluido el arranque.
+3. El helper consulta con `ss` las conexiones establecidas cada 200 ms aproximadamente. Arma el flujo cuando observa una sola conexión del par validado en `awdl0` al puerto local 8771 con al menos 65 536 bytes recibidos. Es un criterio para excluir sesiones cortas de descubrimiento, no una inspección de la petición HTTP. Hasta ese momento sigue la ruta habitual. Al detectar el cierre, ambigüedad o un cambio de identidad desarma la regla. El sondeo no es atómico con el cierre TCP.
+4. Buscar `RX rtw88: flujo de retorno activo` y las muestras JSON de `RX rtw88:` en el journal del ensayo. El helper agrupa diez lecturas de aproximadamente 100 ms. Usar `mono_ms` para el instante de cada lectura y `rx_ack_last_purge_ns` para la última purga del flujo. Verificar los [contadores del controlador](rtw88-rx-ack.md#contadores) tras drenar. No atribuir al parche una pasada sin coincidencias, con la sonda interrumpida o sin selección efectiva en B.
+5. Comparar esperas de socket y huecos de recepción en las métricas de filin, reintentos y errores USB. La referencia con el búfer ampliado es 32,666 s. Para alcanzar 10 MB/s de media con este vídeo deben transcurrir como máximo 27,939 s. Examinar también la velocidad por intervalos para detectar pausas aunque la media sea buena.

@@ -86,3 +86,23 @@ reject 'Opción repetida: --rx-ack-buffer' check --manual --rx-ack-buffer --rx-a
 flag_env_ok 1 "$rx_ack_buffer_var=1" "$rx_ack_buffer_var"
 if flag_env_ok 0 "$rx_ack_buffer_var=1" "$rx_ack_buffer_var"; then die 'La verificación de rollback aceptó la variante de retorno'; fi
 echo 'OK: búfer del retorno optativo, independiente de RX batch8'
+
+rx_base=(--rtw88-probe --ht40-mcs7 --usb-release)
+for opt in --rx-ack-control --rx-ack-release; do
+    reject 'requiere --manual' check "${rx_base[@]}" "$opt"
+    reject 'requiere --usb-release' check --manual "$opt"
+    reject 'requiere --usb-release' check --manual --rtw88-probe --ht40-mcs7 --usb-control "$opt"
+    reject 'incompatible con SGI' check --manual "${rx_base[@]}" --sgi-control "$opt"
+    reject 'único modo de liberación' check --manual "${rx_base[@]}" "$opt" "$opt"
+done
+reject 'único modo de liberación' check --rx-ack-control --rx-ack-release
+check_artifacts() {
+    [[ $1 == */target/diagnostico/rtw88-usb-release/mac80211/net/mac80211/mac80211.ko &&
+       $rtw_dir == */target/diagnostico/rtw88-rx-ack/rtw88/drivers/net/wireless/realtek/rtw88 ]] || die 'Árbol inesperado'
+    printf '%s-%s\n' "$rx_release" "$expected_rx_release"
+    exit 0
+}
+rx_flags=("${rx_base[@]}" --from-fast --ba-batch10 --ba-window --ba-start --rx-batch8 --rx-ack-buffer --manual)
+[[ $(main check "${rx_flags[@]}" --rx-ack-control) == 0-N ]]
+[[ $(main run 1000 "$pin" "${rx_flags[@]}" --rx-ack-release) == 1-Y ]]
+echo 'OK: control y variante de liberación de ACK comparten módulos'
