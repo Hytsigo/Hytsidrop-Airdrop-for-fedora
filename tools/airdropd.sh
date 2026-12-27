@@ -92,14 +92,14 @@ case "$wifi_driver:$awdl_param" in
       luftlift_args+=(--confirm)
     fi
     runuser -u "$RECEIVER_USER" -- env \
-      HOME="$user_home" \
+      HOME="$user_home" HYTSIDROP_NAME_FILE="$user_home/.config/hytsidrop/receiver-name" \
       LANG="${user_lang:-C.UTF-8}" \
       RUST_LOG="${LUFTLIFT_LOG:-luftlift_rs=info}" \
       DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
       XDG_RUNTIME_DIR="/run/user/$uid" \
       "$LUFTLIFT_BIN" "${luftlift_args[@]}" &
     luftlift_pid=$!
-    log "receiving as \"$RECEIVER_NAME\" ($RECEIVER_MODEL) into $OUTPUT_DIR on awdl0"
+    log "receiving ($RECEIVER_MODEL) into $OUTPUT_DIR on awdl0"
     wait "$luftlift_pid" || die "luftlift exited"
     exit 0
     ;;
@@ -264,13 +264,15 @@ if [ "$mon_up" = 0 ]; then
 fi
 nmcli device set "$cell" managed no >/dev/null 2>&1
 
-# Use one DNS label for the AWDL peer and mDNS SRV target. The display
-# name passed to /Discover can still contain spaces or non-ASCII characters.
-label=$(LC_ALL=C tr -cs 'A-Za-z0-9' '-' <<< "$RECEIVER_NAME")
-label=${label#-}
-label=${label:0:63}
-label=${label%-}
-export AIRDROP_HOST_LABEL=${label:-airdropd}
+# The technical AWDL and mDNS host labels must agree. Keep them independent
+# of the user-editable display name, including after a live rename.
+mdns_id_file=/run/hytsidrop-mdns-id
+if [[ ! -e $mdns_id_file ]]; then
+  (umask 077; set -C; od -An -N6 -tx1 /dev/urandom | tr -d ' \n' > "$mdns_id_file")
+fi
+mdns_id=$(< "$mdns_id_file")
+[[ $mdns_id =~ ^[0-9a-f]{12}$ ]] || die "Invalid AirDrop service ID"
+export AIRDROP_HOST_LABEL="hytsidrop-$mdns_id"
 filin_args=(-i "$MON" -c "$channel" -h "$HOST" -N -F -f)
 if [ "${AWDL_ELECTION:-forced}" = auto ]; then
   filin_args+=(--no-force-master)
@@ -317,22 +319,16 @@ luftlift_args=(-i "$HOST" receive -o "$OUTPUT_DIR" -n "$RECEIVER_NAME" -m "$RECE
 if [ "$CONFIRM_INCOMING" = 1 ]; then
   luftlift_args+=(--confirm)
 fi
-mdns_id_file=/run/hytsidrop-mdns-id
-if [[ ! -e $mdns_id_file ]]; then
-  (umask 077; set -C; od -An -N6 -tx1 /dev/urandom | tr -d ' \n' > "$mdns_id_file")
-fi
-mdns_id=$(< "$mdns_id_file")
-[[ $mdns_id =~ ^[0-9a-f]{12}$ ]] || die "Invalid AirDrop service ID"
 runuser -u "$RECEIVER_USER" -- env \
   HYTSIDROP_MDNS_ID="$mdns_id" \
-  HOME="$user_home" \
+  HOME="$user_home" HYTSIDROP_NAME_FILE="$user_home/.config/hytsidrop/receiver-name" \
   LANG="${user_lang:-C.UTF-8}" \
   RUST_LOG="${LUFTLIFT_LOG:-luftlift_rs=info}" \
   DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
   XDG_RUNTIME_DIR="/run/user/$uid" \
   "$LUFTLIFT_BIN" "${luftlift_args[@]}" &
 luftlift_pid=$!
-log "receiving as \"$RECEIVER_NAME\" ($RECEIVER_MODEL) into $OUTPUT_DIR (channel $channel, confirm=$CONFIRM_INCOMING)"
+log "receiving ($RECEIVER_MODEL) into $OUTPUT_DIR (channel $channel, confirm=$CONFIRM_INCOMING)"
 
 # A driver that reloads after a firmware crash takes the monitor interface
 # with it while filin keeps running: leave, and systemd starts us again.

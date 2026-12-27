@@ -72,6 +72,32 @@ class PanelTest(unittest.TestCase):
         self.app.refresh()
         self.assertEqual(self.app.badge.get_text(), "AirDrop")
 
+    def test_edit_receiver_name_and_cancel(self):
+        from gi.repository import Gtk
+        original = self.app.name_hint.get_text()
+        self.addCleanup(self.app.name_hint.set_text, original)
+        def edit(dialog):
+            entry = next(w for w in dialog.get_content_area() if isinstance(w, Gtk.Entry))
+            self.assertEqual(entry.get_text(), "Equipo")
+            entry.set_text("  ")
+            self.assertFalse(dialog.get_widget_for_response(Gtk.ResponseType.OK).get_sensitive())
+            entry.set_text("Portátil de José")
+            self.assertTrue(dialog.get_widget_for_response(Gtk.ResponseType.OK).get_sensitive())
+            return Gtk.ResponseType.OK
+        with patch.object(panel.display_name, "current", return_value="Equipo"), \
+             patch.object(panel.display_name, "save", side_effect=lambda s: s) as save:
+            with patch.object(Gtk.Dialog, "run", return_value=Gtk.ResponseType.CANCEL):
+                self.app.edit_name(None)
+            save.assert_not_called()
+            with patch.object(Gtk.Dialog, "run", edit):
+                self.app.edit_name(None)
+            save.assert_called_once_with("Portátil de José")
+        self.assertEqual(self.app.name_hint.get_text(), "Portátil de José")
+        self.snapshot.return_value["receiver_name"] = "Portátil de José"
+        self.app.refresh()
+        self.assertEqual(self.app.identity.get_text(), "Visible como Portátil de José")
+        self.assertIn("Portátil de José", self.app.tray_status.get_label())
+
     def test_unplug_and_switch_adapter(self):
         self.active.return_value = None
         self.adapter.return_value = ""

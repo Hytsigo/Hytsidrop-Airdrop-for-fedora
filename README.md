@@ -1,6 +1,6 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# Hytsidrop · AirDrop para Fedora · v0.2.0
+# Hytsidrop · AirDrop para Fedora · v0.2.1
 
 Envía un archivo desde Fedora al iPhone y recibe fotos, vídeos y otros archivos desde el menú **Compartir → AirDrop** de iOS. Hytsidrop usa una conexión Wi-Fi directa mediante Apple Wireless Direct Link (AWDL), una ventana GTK 3 y un icono de bandeja.
 
@@ -37,7 +37,7 @@ bash tools/install-user.sh
 gtk-launch hytsidrop
 ```
 
-El último argumento del primer comando define el nombre visible en AirDrop. Admite de 1 a 63 letras ASCII, números, guiones y guiones bajos. El instalador de sistema vuelve a escribir `/etc/hytsidrop.conf`. Guarda tus ajustes antes de reinstalar. Si cambia la pantalla Wayland, actualiza esa configuración con la radio detenida.
+El último argumento del primer comando define el nombre inicial en AirDrop. El instalador admite de 1 a 63 letras ASCII, números, guiones y guiones bajos. Después puedes [cambiar el nombre en el panel](#cambiar-el-nombre-en-airdrop). El instalador de sistema vuelve a escribir `/etc/hytsidrop.conf`. Guarda tus ajustes antes de reinstalar. Si cambia la pantalla Wayland, actualiza esa configuración con la radio detenida.
 
 **Perfil USB predeterminado en equipos preparados.** La versión 0.2.0 da prioridad al [perfil bidireccional para la RTL8821CU](docs/usb-bidireccional.md) con registro automático del iPhone vinculado. Se mantiene durante la sesión USB, sin temporizador. Al activarlo o detenerlo se puede interrumpir brevemente el Wi-Fi del PC.
 
@@ -53,6 +53,12 @@ El panel muestra el nombre visible, el canal que comunica la radio y el estado d
   <img src="assets/panel.png" width="345" alt="Panel de Hytsidrop con recepción USB y confirmación obligatoria">
   <img src="assets/recepcion.png" width="345" alt="Progreso de una recepción simulada con velocidad y tiempo restante">
 </p>
+
+### Cambiar el nombre en AirDrop
+
+En **Nombre en AirDrop**, pulsa **Editar**, escribe el nombre que verán los demás dispositivos y selecciona **Guardar**. Puedes usar entre 1 y 63 caracteres visibles, incluidos espacios y tildes, por ejemplo **Portátil de María**.
+
+El cambio se aplica al enviar y recibir sin reiniciar la radio. Si el iPhone todavía muestra el nombre anterior, cierra y vuelve a abrir **Compartir → AirDrop**. La preferencia se guarda en `~/.config/hytsidrop/receiver-name` y tiene prioridad sobre el nombre de instalación. El nombre del sistema y la carpeta de descargas se mantienen.
 
 ### Del PC al iPhone
 

@@ -32,6 +32,7 @@ fn now_unix_ms() -> u64 {
 pub struct IntrospectState {
     /// `ReceiverComputerName` shown in the Apple AirDrop picker.
     pub receiver_name: Mutex<String>,
+    name_file: Option<std::path::PathBuf>,
     /// True once mDNS announce has succeeded.
     pub mdns_announced: AtomicBool,
     /// Port the AirDrop HTTPS listener is bound to (8771).
@@ -65,6 +66,7 @@ impl Default for IntrospectState {
     fn default() -> Self {
         Self {
             receiver_name: Mutex::new(String::new()),
+            name_file: None,
             mdns_announced: AtomicBool::new(false),
             https_port: AtomicU16::new(0),
             last_announce_unix_ms: AtomicU64::new(0),
@@ -80,7 +82,41 @@ impl Default for IntrospectState {
     }
 }
 
+fn display_name(file: Option<&std::path::Path>, fallback: &str) -> String {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let read = || {
+        let input = std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(file?).ok()?;
+        if !input.metadata().ok()?.is_file() { return None; }
+        let mut raw = String::new();
+        input.take(256).read_to_string(&mut raw).ok()?;
+        if raw.len() == 256 { return None; }
+        let name = raw.strip_suffix('\n').unwrap_or(&raw).trim_matches(' ');
+        if name.trim().is_empty() || name.chars().count() > 63
+            || name.chars().any(|c| c.is_control() || (c.is_whitespace() && c != ' ')
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        {
+            return None;
+        }
+        Some(name.to_owned())
+    };
+    read().unwrap_or_else(|| fallback.to_owned())
+}
+
 impl IntrospectState {
+    pub fn with_name_file(name_file: Option<std::path::PathBuf>) -> Self {
+        Self { name_file, ..Self::default() }
+    }
+
+    /// Resolve the preference on demand so the next request sees a saved name.
+    pub fn current_name(&self) -> String {
+        let fallback = self.receiver_name.lock().map(|s| s.clone()).unwrap_or_default();
+        display_name(self.name_file.as_deref(), &fallback)
+    }
+
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -126,11 +162,7 @@ impl IntrospectState {
         let last_announce_ms = self.last_announce_unix_ms.load(Ordering::Acquire);
         let now = now_unix_ms();
         let last_announce_ms_ago = now.saturating_sub(last_announce_ms);
-        let receiver_name = self
-            .receiver_name
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default();
+        let receiver_name = self.current_name();
         let last_peer = self.last_peer.lock().map(|s| s.clone()).unwrap_or_default();
         StatusSnapshot {
             receiver_name,
@@ -538,6 +570,32 @@ fn handle_introspect_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_name_is_live_bounded_and_uses_the_installed_fallback() {
+        let dir = std::env::temp_dir().join(format!("hytsidrop-name-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("name");
+        let state = IntrospectState::with_name_file(Some(path.clone()));
+        state.record_announce("Installed".into(), 8771);
+        let read = || state.snapshot().receiver_name;
+        assert_eq!(read(), "Installed");
+        for valid in ["PC de María", "Laptop", &"ñ".repeat(63)] {
+            std::fs::write(&path, format!("{valid}\n")).unwrap();
+            assert_eq!(read(), valid);
+        }
+        for bad in ["", " ", "a\nb", "a\tb", "a\u{202e}b", &"é".repeat(64), &" ".repeat(512)] {
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(read(), "Installed");
+        }
+        std::fs::write(&path, [0xff]).unwrap();
+        assert_eq!(read(), "Installed");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(dir.join("other"), "Private").unwrap();
+        std::os::unix::fs::symlink(dir.join("other"), &path).unwrap();
+        assert_eq!(read(), "Installed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn snapshot_defaults_are_zero_and_unannounced() {

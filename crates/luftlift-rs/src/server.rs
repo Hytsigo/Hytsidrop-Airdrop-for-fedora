@@ -369,7 +369,7 @@ struct UploadOptions {
 fn handle_tls_connection(
     tcp_stream: TcpStream,
     tls_config: Arc<ServerConfig>,
-    cfg: Arc<ReceiverConfig>,
+    mut cfg: Arc<ReceiverConfig>,
     output_dir: Arc<Option<PathBuf>>,
     dump_dir: Option<PathBuf>,
     last_sender: Arc<Mutex<String>>,
@@ -521,6 +521,14 @@ fn handle_tls_connection(
         // even if the handler errors out.
         bump_introspect_for_request(&introspect, &req);
 
+        // The picker can keep a TLS connection open across a rename. Use
+        // the same name as /status, releasing the lock before prompting.
+        if matches!(req.path.as_str(), "/Discover" | "/Ask") {
+            let name = introspect.current_name();
+            if !name.is_empty() && name != cfg.computer_name {
+                Arc::make_mut(&mut cfg).computer_name = name;
+            }
+        }
         let result = handle_post_with_ask_policy(&req, &cfg, |ask| {
             let ok = !confirm_incoming || (ask.is_some() && prompt_confirm_incoming(ask, reader.get_ref().sock.tcp()));
             accepted = if ok { ask.cloned() } else { None };
@@ -1631,6 +1639,51 @@ mod tests {
         let mut body = Vec::new();
         Value::Dictionary(d).to_writer_binary(&mut body).unwrap();
         body
+    }
+
+    #[test]
+    fn rename_reaches_discover_and_ask_on_an_existing_tls_connection() {
+        use crate::client::{build_ask_request, FileToSend, SenderConfig};
+        use crate::tls::{build_client_config, build_server_config, generate_self_signed_cert};
+        let cert = generate_self_signed_cert().unwrap();
+        let server = Arc::new(build_server_config(&cert).unwrap());
+        let client = Arc::new(build_client_config().unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(IntrospectState::new());
+        let shared = state.clone();
+        let sender = thread::spawn(move || {
+            let tcp = TcpStream::connect(addr).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let conn = rustls::ClientConnection::new(client, "localhost".try_into().unwrap()).unwrap();
+            let mut stream = BufReader::new(rustls::StreamOwned::new(conn, tcp));
+            let sender = SenderConfig::new("Phone", "iPhone", "com.apple.sharing");
+            let file = FileToSend {
+                name: "sample.txt".into(), uti_type: "public.text".into(), data: vec![42],
+            };
+            let ask = build_ask_request(&sender, "TID", &[file]).body;
+            for (path, body, expected) in [
+                ("Discover", Vec::new(), "Fedora"),
+                ("Discover", Vec::new(), "Equipo de María"),
+                ("Ask", ask, "Equipo de María"),
+            ] {
+                *shared.receiver_name.lock().unwrap() = expected.into();
+                let tls = stream.get_mut();
+                write!(tls, "POST /{path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+                tls.write_all(&body).unwrap();
+                tls.flush().unwrap();
+                let head = read_headers(&mut stream).unwrap();
+                assert!(head.starts_with(b"HTTP/1.1 200"));
+                let reply = read_body(&mut stream, &head).unwrap();
+                let data = plist::Value::from_reader(Cursor::new(reply)).unwrap();
+                assert_eq!(data.as_dictionary().unwrap()["ReceiverComputerName"].as_string(), Some(expected));
+            }
+        });
+        let (tcp, _) = listener.accept().unwrap();
+        handle_tls_connection(tcp, server, Arc::new(cfg()), Arc::new(None), None,
+            Arc::new(Mutex::new(String::new())), state, false,
+            UploadOptions { streaming: true, ack_auto: true }).unwrap();
+        sender.join().unwrap();
     }
 
     #[test]

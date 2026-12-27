@@ -101,7 +101,9 @@ fn main() -> Result<()> {
     // for the introspect API is only spawned by `receive`; `find` and `send`
     // never expose it (the layer is a no-op until set_trace_level is called,
     // which only POST /trace can do, and only `receive` serves that).
-    let introspect = Arc::new(IntrospectState::new());
+    let introspect = Arc::new(IntrospectState::with_name_file(
+        std::env::var_os("HYTSIDROP_NAME_FILE").map(PathBuf::from),
+    ));
 
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
@@ -165,21 +167,17 @@ fn receive(
     let tls_config = tls::build_server_config(&cert)?;
     tracing::info!("TLS cert generated");
 
-    // The AirDrop picker displays ReceiverComputerName (from the /Discover and
-    // /Ask response plists), NOT the mDNS instance name. Default to
-    // `<base>-<pid>` so a fresh run is distinguishable from stale ghosts; an
-    // explicit --name is used verbatim. The mDNS instance name continues to
-    // embed the PID separately (in build_airdrop_service_info) for the same
-    // reason at the mDNS layer.
+    // The desktop can change ReceiverComputerName without replacing the
+    // service identity. The CLI name remains the fallback for this session.
     let base_name = default_base_name();
     let receiver_name = resolve_receiver_name(&name, &base_name);
+    *introspect.receiver_name.lock().unwrap() = receiver_name.clone();
     let computer_model = if model.trim().is_empty() {
         "MacBookPro".to_string()
     } else {
         model.trim().to_string()
     };
     tracing::info!(
-        receiver_name = %receiver_name,
         computer_model = %computer_model,
         "receiver display identity (shown in AirDrop picker)"
     );

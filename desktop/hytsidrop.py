@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from urllib.request import urlopen
 
+import display_name
 import send
 from approval import Approval
 from gi.repository import Gio, GLib, Gtk, Pango
@@ -254,6 +255,13 @@ class App(Gtk.Application):
 
         settings = styled(Gtk.Box(orientation=Gtk.Orientation.VERTICAL), "panel")
         box.add(settings)
+        edit = Gtk.Button(label="Editar")
+        edit.connect("clicked", self.edit_name)
+        self.name_hint = row(settings, "Nombre en AirDrop", display_name.current(), edit)
+        self.name_hint.set_ellipsize(Pango.EllipsizeMode.END)
+        self.name_hint.set_lines(1)
+        self.name_hint.set_tooltip_text(self.name_hint.get_text())
+        settings.add(Gtk.Separator())
         folder = Gtk.Button(label="Abrir")
         folder.connect("clicked", lambda *_: self.folder())
         row(settings, "Guardar archivos en", "~/Descargas/Hytsidrop", folder)
@@ -279,6 +287,54 @@ class App(Gtk.Application):
         box.show_all()
         bar.show_all()
         threading.Thread(target=self.watch, daemon=True).start()
+
+    def edit_name(self, _button):
+        dialog = Gtk.Dialog(title="Nombre en AirDrop", transient_for=self.window, modal=True)
+        dialog.set_name("hytsidrop")
+        dialog.set_resizable(False)
+        dialog.set_default_size(384, -1)
+        dialog.add_buttons("Cancelar", Gtk.ResponseType.CANCEL, "Guardar", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        save = dialog.get_widget_for_response(Gtk.ResponseType.OK)
+        save.get_style_context().add_class("suggested-action")
+        area = dialog.get_content_area()
+        area.set_border_width(16)
+        area.set_spacing(10)
+        caption = Gtk.Label(label="Nombre que verán los demás dispositivos", xalign=0)
+        area.add(caption)
+        entry = Gtk.Entry(text=display_name.current(), activates_default=True)
+        entry.get_accessible().set_name("Nombre en AirDrop")
+        area.add(entry)
+        hint = Gtk.Label(xalign=0, wrap=True, max_width_chars=42)
+        hint.get_style_context().add_class("detail")
+        area.add(hint)
+
+        def changed(widget):
+            try:
+                name = display_name.validated(widget.get_text())
+                hint.set_text(f"{len(name)} de 63 caracteres · Se permiten espacios y tildes.")
+                save.set_sensitive(True)
+            except ValueError as exc:
+                hint.set_text(str(exc))
+                save.set_sensitive(False)
+
+        entry.connect("changed", changed)
+        changed(entry)
+        dialog.show_all()
+        entry.grab_focus()
+        entry.select_region(0, -1)
+        while dialog.run() == Gtk.ResponseType.OK:
+            try:
+                name = display_name.save(entry.get_text())
+            except (OSError, ValueError) as exc:
+                hint.set_text(f"No se pudo guardar el nombre. {exc}")
+                continue
+            self.name_hint.set_text(name)
+            self.name_hint.set_tooltip_text(name)
+            if self.running:
+                notify("Nombre guardado. Si ves el anterior, vuelve a abrir AirDrop en el otro dispositivo.")
+            break
+        dialog.destroy()
 
     def build_tray_menu(self):
         menu = Gtk.Menu()
