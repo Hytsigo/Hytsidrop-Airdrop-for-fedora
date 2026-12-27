@@ -1,0 +1,16 @@
+[Unit]
+Description=Hytsidrop: registro del iPhone y retorno de ACK
+BindsTo=hytsidrop@usb.service
+PartOf=hytsidrop@usb.service
+After=hytsidrop@usb.service
+ConditionPathExists=/run/hytsidrop-usb-ba/active
+
+[Service]
+ExecStart=/usr/bin/python3 -I -B -u /usr/local/libexec/hytsidrop/usb-ba/par_usb.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=128M

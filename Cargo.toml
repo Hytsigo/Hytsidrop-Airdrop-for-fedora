@@ -6,9 +6,10 @@ members = [
 ]
 
 [workspace.package]
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-only"
-description = "hytsidrop — native AirDrop receiver daemon and desktop tray for Linux over stock 5 GHz Wi-Fi"
+description = "hytsidrop — native AirDrop transfers and desktop tray for Fedora"
 
 # Shared dependency versions.
 [workspace.dependencies]

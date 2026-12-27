@@ -4371,7 +4371,7 @@ pub mod cli {
     }
 
     #[derive(Debug, Parser)]
-    #[command(name = "filin", disable_help_flag = true)]
+    #[command(name = "filin", version, disable_help_flag = true)]
     struct Args {
         #[arg(long = "help", action = clap::ArgAction::Help, help = "Print help")]
         _help: Option<bool>,
@@ -6144,7 +6144,7 @@ pub mod state {
 pub mod runtime {
     use std::fs::File;
     use std::io::{Read, Write};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, RawFd};
 
     use crate::{
         awdl, channel, ieee80211, iface::Config, os, pcap, radiotap, rx, sync::TsftBridge,
@@ -6330,11 +6330,48 @@ pub mod runtime {
     pub struct Links {
         pub tap: File,
         pub packet: os::packet::PacketSocket,
+        return_tx: Option<ReturnTx>,
         self_addr: [u8; 6],
         anchor_channel: u16,
         monitor_iface: String,
         host_iface: String,
         pcap: Option<pcap::Writer<File>>,
+    }
+
+    struct ReturnTx {
+        packet: os::packet::PacketSocket,
+        ifindex: i32,
+    }
+
+    impl ReturnTx {
+        fn open(ifindex: i32, effective_bytes: i32) -> Result<Self, os::packet::Error> {
+            let packet = os::packet::PacketSocket::open_tx_only(ifindex)?;
+            if packet.send_buffer_bytes()? != effective_bytes {
+                packet.set_send_buffer_bytes(effective_bytes / 2)?;
+                if packet.send_buffer_bytes()? != effective_bytes {
+                    return Err(os::packet::Error::Io(libc::ENOBUFS));
+                }
+            }
+            Ok(Self { packet, ifindex })
+        }
+    }
+
+    impl Links {
+        fn return_socket(&self, receiver_return: bool) -> Option<&ReturnTx> {
+            self.return_tx.as_ref().filter(|_| receiver_return)
+        }
+
+        fn data_poll_interest(
+            &self, frame: &PendingFrame, enabled: bool, now_us: u64,
+        ) -> (libc::c_short, RawFd) {
+            let events = frame.hold.packet_poll_events(enabled, now_us);
+            if events & libc::POLLOUT != 0 {
+                if let Some(tx) = self.return_socket(frame.receiver_return) {
+                    return (libc::POLLIN, tx.packet.as_raw_fd());
+                }
+            }
+            (events, -1)
+        }
     }
 
     // During an opt-in upload allow a burst to remain charged to the
@@ -6652,6 +6689,23 @@ pub mod runtime {
         let buffer_mode = if ack_buffer { Some("1") } else { buffer_mode.as_deref() };
         let packet = open_monitor_packet(&config.monitor_iface, buffer_mode)
             .map_err(|_| Error::Packet)?;
+        let return_tx = if std::env::var("HYTSIDROP_RX_RETURN_SOCKET_EXPERIMENT").as_deref() == Ok("1") {
+            let ifindex = os::netdev::ifindex(mon) as i32;
+            match packet.send_buffer_bytes()
+                .and_then(|bytes| ReturnTx::open(ifindex, bytes).map(|tx| (tx, bytes)))
+            {
+                Ok((tx, effective_bytes)) => {
+                    tracing::info!(ifindex, effective_bytes, "AWDL TCP return socket enabled");
+                    Some(tx)
+                }
+                Err(err) => {
+                    tracing::warn!(?err, "could not isolate AWDL TCP return; using monitor socket");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let pcap = config
             .pcap_path
             .as_deref()
@@ -6665,6 +6719,7 @@ pub mod runtime {
         Ok(Links {
             tap,
             packet,
+            return_tx,
             self_addr: monitor_addr,
             anchor_channel: config.anchor_channel,
             monitor_iface: config.monitor_iface.clone(),
@@ -7266,6 +7321,11 @@ pub mod runtime {
                     events: libc::POLLIN,
                     revents: 0,
                 },
+                libc::pollfd {
+                    fd: -1,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                },
             ];
             // Only poll the tap if we don't already have a pending frame.
             if pending_tx.is_some() {
@@ -7275,7 +7335,8 @@ pub mod runtime {
             if let Some(frame) = pending_tx.as_ref() {
                 let pollout_enabled = (tx_pollout && frame.receiver_return)
                     || (tx_pollout_qos && frame.ba_qos);
-                fds[0].events = frame.hold.packet_poll_events(pollout_enabled, before_poll_us);
+                (fds[0].events, fds[4].fd) =
+                    links.data_poll_interest(frame, pollout_enabled, before_poll_us);
             }
             let drain_buffer = !buffered.is_empty() && pending_tx.is_none();
             let poll_timeout_ms = if drain_buffer { 0 } else { announce.poll_timeout_ms(before_poll_us) };
@@ -7305,8 +7366,15 @@ pub mod runtime {
             if poll_revents_is_error(fds[2].revents) { usb.fail(libc::EIO); }
             let usb_ready = fds[2].revents == libc::POLLOUT;
             if usb_ready { usb.wake(host_time_us()); }
+            if poll_revents_is_error(fds[4].revents) {
+                tracing::error!(revents = fds[4].revents, "AWDL TCP return socket failed");
+                return Err(Error::Packet);
+            }
+            let return_wake = fds[4].revents == libc::POLLOUT
+                && fds[..4].iter().all(|fd| fd.revents == 0);
             pollout_woke = ((wait.is_none() && fds[0].events & libc::POLLOUT != 0
                 && is_pollout_only_wake(fds[0].revents, fds[1].revents))
+                || return_wake
                 || (usb_ready && fds[0].revents == 0 && fds[1].revents == 0))
                 && announce.poll_timeout_ms(host_time_us()) > 0;
 
@@ -8329,7 +8397,12 @@ pub mod runtime {
         if let Some(result) = usb.attempt(frame, awdl_state.current_channel, now_us) {
             return result;
         }
-        match links.packet.send(&frame.radiotap_frame) {
+        let return_socket = links.return_socket(frame.receiver_return);
+        let send = |bytes: &[u8]| match return_socket {
+            Some(tx) => tx.packet.send_tx(tx.ifindex, bytes),
+            None => links.packet.send(bytes),
+        };
+        match send(&frame.radiotap_frame) {
             Ok(sent) => {
                 if frame.ba_qos {
                     if sent != frame.radiotap_frame.len() {
@@ -8366,7 +8439,7 @@ pub mod runtime {
                 if unicast && retries > 0 {
                     let retry = with_retry_bit(&frame.radiotap_frame);
                     for _ in 0..retries {
-                        let result = links.packet.send(&retry);
+                        let result = send(&retry);
                         if frame.receiver_return {
                             match result {
                                 Ok(sent) if sent == retry.len() => metrics.return_blind_copies += 1,
@@ -10695,6 +10768,104 @@ pub mod runtime {
         }
 
         #[test]
+        fn isolated_return_uses_its_own_budget_and_pollout_without_spilling() {
+            use std::os::unix::net::UnixDatagram;
+
+            let (monitor, monitor_rx) = UnixDatagram::pair().unwrap();
+            let (return_tx, return_rx) = UnixDatagram::pair().unwrap();
+            for socket in [&monitor, &monitor_rx, &return_tx, &return_rx] {
+                socket.set_nonblocking(true).unwrap();
+            }
+            let mut links = Links {
+                tap: File::open("/dev/null").unwrap(),
+                packet: os::packet::PacketSocket::from_unix_datagram(monitor),
+                return_tx: Some(ReturnTx {
+                    packet: os::packet::PacketSocket::from_unix_datagram(return_tx),
+                    ifindex: 0,
+                }),
+                self_addr: [2, 0, 0, 0, 0, 1],
+                anchor_channel: 149,
+                monitor_iface: "mon0".into(),
+                host_iface: "awdl0".into(),
+                pcap: None,
+            };
+            let dedicated = &links.return_tx.as_ref().unwrap().packet;
+            let fill = |socket: &os::packet::PacketSocket| {
+                socket.set_send_buffer_bytes(8 * 1024).unwrap();
+                for _ in 0..64 {
+                    match socket.send(&[0x11; 1024]) {
+                        Ok(1024) => {}
+                        Err(err) if crate::rx_metrics::is_would_block(err.errno()) => return,
+                        result => panic!("unexpected fill result: {result:?}"),
+                    }
+                }
+                panic!("fixture socket did not saturate");
+            };
+            fill(&links.packet);
+            let now = 1_000_000;
+            let peer = [2, 0, 0, 0, 0, 2];
+            let mut state = crate::state::AwdlState::new(links.self_addr, "test".into(), 149, now);
+            state.enable_fixed_radio();
+            state.peers.touch(peer, now);
+            let counters = crate::introspect::Counters::new();
+            let mut metrics = crate::rx_metrics::Window::default();
+            let mut frame = PendingFrame {
+                synack: false,
+                receiver_return: true,
+                ba_qos: false,
+                qos_errors: 0,
+                hold: TxHold::default(),
+                radiotap_frame: vec![0x42; 100],
+                dst: peer,
+                seq: 88,
+                extra_retries: 0,
+            };
+            let mut send = |links: &Links, frame: &mut PendingFrame, dt| {
+                try_send_data(links, &state, now + dt, frame, 0, &counters, &mut metrics)
+            };
+            let mut buf = [0; 1024];
+            assert_eq!(send(&links, &mut frame, 0), TxOutcome::Sent);
+            assert_eq!(return_rx.recv(&mut buf).unwrap(), frame.radiotap_frame.len());
+            assert_eq!(&buf[..100], &frame.radiotap_frame);
+            while monitor_rx.recv(&mut buf).is_ok() {
+                assert_eq!(buf[0], 0x11);
+            }
+
+            fill(dedicated);
+            assert_eq!(send(&links, &mut frame, 10), TxOutcome::Hold(HoldCause::WouldBlock));
+            assert_eq!(links.data_poll_interest(&frame, false, now + 10), (libc::POLLIN, -1));
+            let fd = dedicated.as_raw_fd();
+            assert_eq!(links.data_poll_interest(&frame, true, now + 10), (libc::POLLIN, fd));
+            assert_eq!(monitor_rx.recv(&mut buf).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+
+            frame.receiver_return = false;
+            assert_eq!(send(&links, &mut frame, 11), TxOutcome::Sent);
+            assert_eq!(monitor_rx.recv(&mut buf).unwrap(), 100);
+            frame.receiver_return = true;
+            let mut fds = [libc::pollfd { fd, events: libc::POLLOUT, revents: 0 }];
+            assert_eq!(poll_tx(&mut fds, 0, None), 0);
+            while return_rx.recv(&mut buf).is_ok() {
+                assert_eq!(buf[0], 0x11);
+            }
+            assert_eq!(poll_tx(&mut fds, 0, None), 1);
+            assert_eq!(fds[0].revents, libc::POLLOUT);
+            assert_eq!(send(&links, &mut frame, 12), TxOutcome::Sent);
+            assert_eq!(return_rx.recv(&mut buf).unwrap(), 100);
+            assert_eq!(&buf[..100], &frame.radiotap_frame);
+            assert_eq!(frame.seq, 88);
+
+            links.return_tx = None;
+            fill(&links.packet);
+            assert_eq!(send(&links, &mut frame, 13), TxOutcome::Hold(HoldCause::WouldBlock));
+            assert_eq!(links.data_poll_interest(&frame, true, now + 13),
+                       (libc::POLLIN | libc::POLLOUT, -1));
+            assert_eq!(metrics.return_injected, 2);
+            let metrics = serde_json::to_value(metrics).unwrap();
+            assert_eq!(metrics["return_send_errors"], 2);
+            assert_eq!(metrics["return_send_error_classes"]["would_block"], 2);
+        }
+
+        #[test]
         fn usb_tx_isolated_resaturation_and_switch_while_held() {
             fn sockets() -> (os::packet::PacketSocket, std::os::unix::net::UnixDatagram) {
                 let (tx, rx) = std::os::unix::net::UnixDatagram::pair().unwrap();
@@ -10710,6 +10881,7 @@ pub mod runtime {
             let peer = [2, 0, 0, 0, 0, 2];
             let links = Links {
                 tap: std::fs::File::open("/dev/null").unwrap(), packet: monitor,
+                return_tx: None,
                 self_addr: [2, 0, 0, 0, 0, 1], anchor_channel: 149,
                 monitor_iface: "mon0".into(), host_iface: "awdl0".into(), pcap: None,
             };
@@ -10791,6 +10963,7 @@ pub mod runtime {
             let links = Links {
                 tap: std::fs::File::open("/dev/null").unwrap(),
                 packet: crate::os::packet::PacketSocket::from_unix_datagram(sender),
+                return_tx: None,
                 self_addr: self_mac,
                 anchor_channel: 149,
                 monitor_iface: "mon0".into(),
@@ -11129,6 +11302,12 @@ pub mod os {
             }
 
             pub(crate) fn open_tx(ifindex: i32) -> Result<Self, Error> {
+                let socket = Self::open_tx_only(ifindex)?;
+                socket.configure_tx()?;
+                Ok(socket)
+            }
+
+            pub(crate) fn open_tx_only(ifindex: i32) -> Result<Self, Error> {
                 let mut plan = plan_bind(ifindex)?;
                 plan.protocol_be = 0; // never register a packet receive hook
                 Self::open_plan(plan)
@@ -11175,9 +11354,7 @@ pub mod os {
                 }
 
                 if plan.protocol_be == 0 {
-                    let socket = Self { fd };
-                    socket.configure_tx()?;
-                    return Ok(socket);
+                    return Ok(Self { fd });
                 }
                 // Best-effort larger RX socket buffer (4 MiB) so high-rate 5 GHz
                 // / 2x2 MIMO bursts do not overflow AF_PACKET between poll ticks.

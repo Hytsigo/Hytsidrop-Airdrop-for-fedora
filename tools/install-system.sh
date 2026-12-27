@@ -8,6 +8,10 @@ display=${1:-wayland-0}
 receiver=${2:-Hytsidrop}
 [[ $receiver =~ ^[a-zA-Z0-9_-]{1,63}$ ]]
 dir=/usr/local/libexec/hytsidrop
+if [[ -d $dir/usb-ba ]]; then
+    [[ ! -e /run/hytsidrop-usb-ba && $(< "$dir/usb-ba/uid") == "$SUDO_UID" ]] ||
+        { echo 'Desactiva la USB y usa la cuenta que vinculó el iPhone' >&2; exit 1; }
+fi
 install -d "$dir"
 install -m755 tools/{adapter.sh,start-radio,airdropd.sh} target/release/{filin,luftlift} "$dir/"
 install -m644 tools/hytsidrop@.service /etc/systemd/system/
@@ -19,6 +23,13 @@ for mode in usb internal; do
     install -d "$folder"
     printf '[Unit]\nConflicts=hytsidrop@%s.service\n' "$other" > "$folder/mode.conf"
 done
+# Keep the provisioned profile first on upgrades. The private modules and
+# the local phone identity belong to the installation, never to the checkout.
+if [[ -d $dir/usb-ba ]]; then
+    source tools/usb-ba-files.sh
+    install_ba_programs "$dir/usb-ba"
+    publish_ba_profile "$dir"
+fi
 cat > /etc/polkit-1/rules.d/49-hytsidrop.rules <<RULE
 polkit.addRule(function(action,subject) {
   if (subject.active && subject.local && subject.user == "$user" &&
@@ -28,5 +39,6 @@ polkit.addRule(function(action,subject) {
     return polkit.Result.YES;
 });
 RULE
-restorecon -R "$dir" /etc/hytsidrop.conf /etc/systemd/system/hytsidrop@* /etc/polkit-1/rules.d/49-hytsidrop.rules
+restorecon "$dir" "$dir"/{adapter.sh,start-radio,airdropd.sh,filin,luftlift}
+restorecon -R /etc/hytsidrop.conf /etc/systemd/system/hytsidrop@* /etc/polkit-1/rules.d/49-hytsidrop.rules
 systemctl daemon-reload

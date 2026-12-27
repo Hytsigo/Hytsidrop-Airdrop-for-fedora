@@ -1,0 +1,80 @@
+diff --git a/drivers/net/wireless/realtek/rtw88/main.h b/drivers/net/wireless/realtek/rtw88/main.h
+--- a/drivers/net/wireless/realtek/rtw88/main.h
++++ b/drivers/net/wireless/realtek/rtw88/main.h
+@@ -2172,6 +2172,7 @@
+ 		struct rtw_awdl_rx_ack_flow flow;
+ 		atomic64_t matched, skip_owner, skip_feedback, selected;
+ 		atomic64_t ba_candidate, ba_skipped;
++		atomic64_t nonqos_skipped;
+ 		atomic64_t usb_ok, usb_err, usb_submit_err, sock_truesize;
+ 		atomic64_t report_queued, report_c2h, report_purged;
+ 		atomic64_t last_purge_ns, purge_age[12];
+diff --git a/drivers/net/wireless/realtek/rtw88/tx.c b/drivers/net/wireless/realtek/rtw88/tx.c
+--- a/drivers/net/wireless/realtek/rtw88/tx.c
++++ b/drivers/net/wireless/realtek/rtw88/tx.c
+@@ -35,6 +35,9 @@
+ static bool awdl_rx_ack_no_ba;
+ module_param(awdl_rx_ack_no_ba, bool, 0444);
+ MODULE_PARM_DESC(awdl_rx_ack_no_ba, "Skip new BA triggers from selected TID 0 AWDL return ACKs");
++static bool awdl_nonqos_no_ba;
++module_param(awdl_nonqos_no_ba, bool, 0444);
++MODULE_PARM_DESC(awdl_nonqos_no_ba, "Avoid starting BA from injected non-QoS AWDL frames on TID 0");
+ module_param(awdl_rx_ack_release, bool, 0444);
+ MODULE_PARM_DESC(awdl_rx_ack_release, "Retire the armed AWDL TCP ACK flow at USB completion (otherwise observe)");
+ 
+@@ -211,6 +214,7 @@
+ 	RX_ACK_PRINT(matched);
+ 	RX_ACK_PRINT(ba_candidate);
+ 	RX_ACK_PRINT(ba_skipped);
++	RX_ACK_PRINT(nonqos_skipped);
+ 	RX_ACK_PRINT(skip_owner);
+ 	RX_ACK_PRINT(skip_feedback);
+ 	RX_ACK_PRINT(selected);
+@@ -1016,6 +1020,36 @@
+ 	ieee80211_free_txskb(rtwdev->hw, skb);
+ }
+ 
++/* Before the transfer selector is armed, discovery and TLS already share
++ * TXQ 0 with return ACKs. Plain data cannot use QoS Block Ack. Do not
++ * trigger a new session for it; leave packet handling and feedback alone.
++ */
++static bool rtw_awdl_nonqos(struct rtw_dev *rtwdev, struct ieee80211_txq *txq,
++			    struct sk_buff *skb)
++{
++	static const u8 bssid[] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
++	static const u8 snap[] = { 0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2,
++				   0x08, 0x00, 0x03, 0x04 };
++	const struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	const struct ieee80211_vif *vif = txq->vif;
++	const u8 *p = skb->data;
++
++	if (!awdl_nonqos_no_ba || !rtwdev->awdl_ba.enabled || txq->tid != 0 ||
++	    !txq->sta || !vif || info->control.vif != vif ||
++	    vif->type != NL80211_IFTYPE_ADHOC || !READ_ONCE(vif->cfg.ibss_joined) ||
++	    info->band != NL80211_BAND_5GHZ || !(info->flags & IEEE80211_TX_CTL_INJECTED) ||
++	    info->flags & (IEEE80211_TX_CTL_TX_OFFCHAN | IEEE80211_TX_CTL_HW_80211_ENCAP |
++			   IEEE80211_TX_CTL_AMPDU) || skb_headlen(skb) < 40)
++		return false;
++
++	return p[0] == 0x08 && !(p[1] & ~0x08) && !(p[22] & 0x0f) &&
++	       !(p[4] & 1) && !memcmp(p + 4, txq->sta->addr, ETH_ALEN) &&
++	       !memcmp(p + 10, vif->addr, ETH_ALEN) &&
++	       !memcmp(p + 16, bssid, sizeof(bssid)) &&
++	       !memcmp(p + 24, snap, sizeof(snap)) &&
++	       !p[36] && !p[37] && p[38] == 0x86 && p[39] == 0xdd;
++}
++
+ static bool rtw_txq_check_agg(struct rtw_txq *rtwtxq, struct sk_buff *skb)
+ {
+ 	struct ieee80211_txq *txq = rtwtxq_to_txq(rtwtxq);
+@@ -1141,7 +1175,9 @@
+ 		rtw_awdl_ba_select_ht40(rtwdev, txq, skb, &pkt_info);
+ 	}
+ 	selected = rtw_awdl_rx_ack_select(rtwdev, txq->sta, skb, &pkt_info);
+-	if (start_ba)
++	if (start_ba && !selected && rtw_awdl_nonqos(rtwdev, txq, skb))
++		atomic64_inc(&rtwdev->awdl_rx_ack.nonqos_skipped);
++	else if (start_ba)
+ 		rtw_txq_start_ba(rtwdev, txq, selected);
+ 	if (!selected)
+ 		rtw_awdl_txq_report(rtwdev, skb, &pkt_info);

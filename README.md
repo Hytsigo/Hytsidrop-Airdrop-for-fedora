@@ -1,6 +1,6 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# Hytsidrop · AirDrop para Fedora
+# Hytsidrop · AirDrop para Fedora · v0.2.0
 
 Envía un archivo desde Fedora al iPhone y recibe fotos, vídeos y otros archivos desde el menú **Compartir → AirDrop** de iOS. Hytsidrop usa una conexión Wi-Fi directa mediante Apple Wireless Direct Link (AWDL), una ventana GTK 3 y un icono de bandeja.
 
@@ -39,7 +39,9 @@ gtk-launch hytsidrop
 
 El último argumento del primer comando define el nombre visible en AirDrop. Admite de 1 a 63 letras ASCII, números, guiones y guiones bajos. El instalador de sistema vuelve a escribir `/etc/hytsidrop.conf`. Guarda tus ajustes antes de reinstalar. Si cambia la pantalla Wayland, actualiza esa configuración con la radio detenida.
 
-La instalación normal usa el controlador de Fedora. El [perfil USB rápido](docs/usb-rates.md) requiere preparación aparte y un kernel concreto. Los parches del directorio [patches](patches/) son experimentos independientes. Aplicarlos todos juntos puede impedir el funcionamiento de la radio.
+**Perfil USB predeterminado en equipos preparados.** La versión 0.2.0 da prioridad al [perfil bidireccional para la RTL8821CU](docs/usb-bidireccional.md) con registro automático del iPhone vinculado. Se mantiene durante la sesión USB, sin temporizador. Al activarlo o detenerlo se puede interrumpir brevemente el Wi-Fi del PC.
+
+La primera instalación usa los módulos de Fedora hasta que prepares los del kernel compatible y vincules el teléfono. Las actualizaciones conservan esa vinculación. Si el perfil no es compatible, Hytsidrop intenta el [perfil USB anterior](docs/usb-rates.md) si está instalado y, en su defecto, usa Fedora. Los [parches](patches/) incluyen experimentos alternativos. Aplica solo la secuencia documentada para tu perfil.
 
 ## Enviar y recibir
 
@@ -91,7 +93,7 @@ Si usas la tarjeta interna, sustituye `@usb` por `@internal`. Oculta nombres, di
 
 La velocidad de envío es una media desde el inicio de la carga, descontando la cola TCP pendiente. En recepción se estima sobre el crecimiento de los archivos temporales durante los últimos 20 segundos. Para comparar envíos usa bytes originales divididos por los segundos hasta el HTTP final y por 1 000 000.
 
-En el [ensayo temporal con lotes de diez](docs/ba-tx-resultado.md#prueba-manual-de-ida-y-vuelta-del-26-de-diciembre-de-2026) se midieron 10,50 MB/s hacia el iPhone 14 estándar y 8,74 MB/s hacia el PC con el mismo tamaño de vídeo. Fue una prueba por sentido. La instalación normal no activa ese controlador. El objetivo de 10 MB/s sostenidos en ambos sentidos sigue pendiente.
+En el [ensayo temporal con lotes de diez](docs/ba-tx-resultado.md#prueba-manual-de-ida-y-vuelta-del-26-de-diciembre-de-2026) se midieron 10,50 MB/s hacia el iPhone 14 estándar y 8,74 MB/s hacia el PC con el mismo tamaño de vídeo. Fue una prueba por sentido. En las [dos recepciones posteriores con el perfil persistente](docs/rtw88-rx-urbs.md#arranque-de-recepción-usb-27-de-diciembre-de-2026) se midieron **9,57 y 8,69 MB/s** con el mismo vídeo. Falta repetir el envío al iPhone con esta última versión y medir ambos sentidos después de un reinicio. Las cifras describen este equipo y no garantizan una velocidad mínima.
 
 La [variante de recepción por lotes](crates/filin-rs/RX-METRICS.md#lectura-de-ráfagas-en-linux) se puede comparar en una red virtual con `bash tools/bench_filin_queue.sh --rx`. Para medir el efecto con un iPhone hay que comparar el tiempo completo de guardado. El panel conserva la ventana móvil de 20 segundos.
 

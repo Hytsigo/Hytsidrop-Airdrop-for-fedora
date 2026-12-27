@@ -335,6 +335,8 @@ class ReportProbe:
         self.mac_flow_path = self.path.with_name("mac80211_awdl_rx_ack_flow")
         self.sources = [(self.path, self.fields)]
         if urbs:
+            self.fields += ("rx_ack_ba_candidate", "rx_ack_ba_skipped")
+            self.sources[0] = (self.path, self.fields)
             self.sources.extend([
                 (self.path.with_name("rtw88_awdl_rx_usb"), self.usb_fields),
                 (self.path.with_name("mac80211_awdl_rx_ack_queues"), self.mac_fields),
@@ -342,6 +344,7 @@ class ReportProbe:
             self.fields = self.fields + self.usb_fields + self.mac_fields
         self.active = None
         self.next_flow = 0
+        self.next_station = 0
         self.next_sample = 0
         self.rows = []
 
@@ -357,6 +360,19 @@ class ReportProbe:
         if self.active != flow:
             self.disarm()
         if flow is None:
+            if self.urbs and now >= self.next_station:
+                self.next_station = now + 5
+                try:
+                    status = subprocess.run(
+                        ["iw", "dev", "awdlibss0", "station", "get", selection["mac"]],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.5)
+                    confirmed = status.returncode == 0
+                except (OSError, subprocess.TimeoutExpired):
+                    confirmed = False
+                if not confirmed:
+                    print("RX rtw88: estación IBSS sin confirmar; repetir el alta antes de enviar",
+                          file=sys.stderr, flush=True)
+                    self.next_station = float("inf")
             return
         identity = interface_identity()
         mon = identity["links"]["mon0"]
@@ -371,7 +387,12 @@ class ReportProbe:
         addr, port = flow
         record = f'{mon["index"]} {mon["mac"]} {selection["mac"]} {addr} {peer} {port}\n'
         if self.urbs:
-            self.mac_flow_path.write_text(record, encoding="ascii")
+            try:
+                self.mac_flow_path.write_text(record, encoding="ascii")
+            except OSError as exc:
+                print(f"RX rtw88: fallo al armar mac80211 errno={exc.errno}",
+                      file=sys.stderr, flush=True)
+                raise
         try:
             self.flow_path.write_text(record, encoding="ascii")
         except OSError:
@@ -439,11 +460,16 @@ def serve_alta(invocation, uid, selection, sample_pin=None, manual=False, probe=
                     now = time.monotonic()
                     probe.sample(now)
                     probe.update_flow(now, selection)
-                except (OSError, ValueError, subprocess.SubprocessError):
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     # Measurement failure must not cut short a live upload.
                     probe.flush()
-                    probe.disarm()
-                    print("RX rtw88: sonda interrumpida", file=sys.stderr, flush=True)
+                    try:
+                        probe.disarm()
+                    except OSError as cleanup:
+                        print(f"RX rtw88: fallo al desarmar errno={cleanup.errno}",
+                              file=sys.stderr, flush=True)
+                    print(f"RX rtw88: sonda interrumpida ({type(exc).__name__}, "
+                          f"errno={getattr(exc, 'errno', None)})", file=sys.stderr, flush=True)
                     probe = None
             server.settimeout(min(remaining, 0.1) if probe is not None else remaining)
             try:

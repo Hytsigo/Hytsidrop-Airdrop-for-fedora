@@ -87,6 +87,19 @@ pub fn build_airdrop_service_info(cfg: &MdnsConfig, addr: IpAddr) -> Result<Serv
     Ok(info)
 }
 
+/// The desktop launcher keeps a single random instance across radio restarts
+/// until reboot. Other callers retain per-process discovery identities.
+pub fn receiver_service_id(configured: Option<String>) -> String {
+    configured
+        .filter(|id| {
+            id.len() == 12
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .unwrap_or_else(generate_service_id)
+}
+
 /// Generate OpenDrop's wire-format service ID without adding a random-number
 /// dependency. Uniqueness, not secrecy, is required here.
 pub fn generate_service_id() -> String {
@@ -286,6 +299,17 @@ mod tests {
         let info =
             build_airdrop_service_info(&cfg(), "127.0.0.1".parse().unwrap()).expect("build info");
         assert_eq!(info.get_fullname(), "0123456789ab._airdrop._tcp.local.");
+    }
+
+    #[test]
+    fn receiver_reuses_only_valid_instance_ids() {
+        let id = "aa00bb11cc22";
+        assert_eq!(receiver_service_id(Some(id.into())), id);
+        for bad in ["", "aa00bb11cc2", "AA00BB11CC22", "bad.name.tcp", "zz00bb11cc22"] {
+            let generated = receiver_service_id(Some(bad.into()));
+            assert_eq!(generated.len(), 12);
+            assert_ne!(generated, bad);
+        }
     }
 
     #[test]

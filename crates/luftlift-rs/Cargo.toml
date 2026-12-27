@@ -1,6 +1,6 @@
 [package]
 name = "luftlift-rs"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 
@@ -36,7 +36,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # Pure-Rust mDNS (no system avahi/dbus dependency) for _airdrop._tcp announce.
 mdns-sd = "0.11"
 # SIGINT/SIGTERM handler for graceful mDNS goodbye (TTL=0) on `receive` exit.
-ctrlc = "3"
+ctrlc = { version = "3", features = ["termination"] }
 # JSON serialisation for the loopback introspection API (/status, /trace).
 # Plain serde_json keeps the introspect surface tiny — no full async runtime.
 serde = { version = "1", features = ["derive"] }

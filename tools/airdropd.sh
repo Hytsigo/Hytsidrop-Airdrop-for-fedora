@@ -113,13 +113,24 @@ case "$driver" in
   rtw88_8821cu|rtw88_8821ce) export AIRDROP_HT_PROFILE=rtl8821 ;;
 esac
 sta_mac=$(cat "/sys/class/net/$WIFI_IFACE/address")
+# NetworkManager may randomize the idle USB MAC while the modules are loading.
+# Keep one locally administered AWDL identity per boot without changing the NIC.
+if [[ $driver == rtw88_8821cu && ${HYTSIDROP_TX_BA:-0} == 1 ]]; then
+  mac_file=/run/hytsidrop-usb-ba.mac
+  if [[ ! -e $mac_file ]]; then
+    (umask 077; set -C; printf '02:%s\n' "$(od -An -N5 -tx1 /dev/urandom | xargs | tr ' ' ':')" > "$mac_file")
+  fi
+  sta_mac=$(< "$mac_file")
+  [[ $sta_mac =~ ^[0-9a-f][26ae](:[0-9a-f]{2}){5}$ ]] || die "Invalid AWDL address"
+fi
 mkdir -p "$RUN"
 
 restore() {
   set +e
   [ -n "$luftlift_pid" ] && kill "$luftlift_pid" 2>/dev/null
-  [ -n "$filin_pid" ] && kill "$filin_pid" 2>/dev/null
+  # Keep the interface alive for the receiver's TTL=0 mDNS goodbye.
   [ -n "$luftlift_pid" ] && wait "$luftlift_pid" 2>/dev/null
+  [ -n "$filin_pid" ] && kill "$filin_pid" 2>/dev/null
   [ -n "$filin_pid" ] && wait "$filin_pid" 2>/dev/null
   ip link delete "$HOST" 2>/dev/null
   iw dev "$MON" del 2>/dev/null
@@ -265,9 +276,10 @@ if [ "${AWDL_ELECTION:-forced}" = auto ]; then
   filin_args+=(--no-force-master)
 fi
 log "AWDL host $AIRDROP_HOST_LABEL.local on $WIFI_IFACE, election=${AWDL_ELECTION:-forced}, HT=${AIRDROP_HT_PROFILE:-default}"
-# Only the USB profile can opt into experimental hardware Block Ack.
+# Default to RX Block Ack on the bidirectional profile. Respect the tray override.
+aggregation="$user_home/.config/hytsidrop/block-ack"
 if [[ $(basename "$(readlink -f "/sys/class/net/$WIFI_IFACE/device/driver")") == rtw88_8821cu &&
-      -f "$user_home/.config/hytsidrop/block-ack" ]]; then
+      ( -f $aggregation || ( ${HYTSIDROP_TX_BA:-0} == 1 && ! -f $aggregation-off ) ) ]]; then
   export HYTSIDROP_RX_AGGREGATION=1
   log "USB experimental Block Ack negotiation enabled"
 fi
@@ -305,7 +317,14 @@ luftlift_args=(-i "$HOST" receive -o "$OUTPUT_DIR" -n "$RECEIVER_NAME" -m "$RECE
 if [ "$CONFIRM_INCOMING" = 1 ]; then
   luftlift_args+=(--confirm)
 fi
+mdns_id_file=/run/hytsidrop-mdns-id
+if [[ ! -e $mdns_id_file ]]; then
+  (umask 077; set -C; od -An -N6 -tx1 /dev/urandom | tr -d ' \n' > "$mdns_id_file")
+fi
+mdns_id=$(< "$mdns_id_file")
+[[ $mdns_id =~ ^[0-9a-f]{12}$ ]] || die "Invalid AirDrop service ID"
 runuser -u "$RECEIVER_USER" -- env \
+  HYTSIDROP_MDNS_ID="$mdns_id" \
   HOME="$user_home" \
   LANG="${user_lang:-C.UTF-8}" \
   RUST_LOG="${LUFTLIFT_LOG:-luftlift_rs=info}" \

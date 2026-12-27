@@ -295,7 +295,8 @@ class App(Gtk.Application):
         ).read_text():
             flag = COMPAT.with_name("block-ack")
             test = Gtk.CheckMenuItem.new_with_label("Block Ack experimental (USB)")
-            test.set_active(flag.exists())
+            profile = Path("/etc/systemd/system/hytsidrop@usb.service.d/60-usb-ba.conf")
+            test.set_active(flag.exists() or (profile.is_file() and not flag.with_name("block-ack-off").exists()))
             test.connect("toggled", self.change_aggregation, flag)
             menu.append(Gtk.SeparatorMenuItem())
             menu.append(test)
@@ -309,9 +310,12 @@ class App(Gtk.Application):
     def change_aggregation(self, button, flag):
         try:
             flag.parent.mkdir(parents=True, exist_ok=True)
+            disabled = flag.with_name("block-ack-off")
             if button.get_active():
                 flag.touch()
+                disabled.unlink(missing_ok=True)
             else:
+                disabled.touch()
                 flag.unlink(missing_ok=True)
             notify(
                 "El ajuste se aplicará al volver a activar el USB. Espera a que termine el envío actual."

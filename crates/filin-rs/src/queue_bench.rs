@@ -1,4 +1,4 @@
-// Run only with tools/bench_filin_queue.sh. No Wi-Fi, files or remote peers.
+// Queue tests for isolated network namespaces. No Wi-Fi, files or remote peers.
 use super::*;
 use std::time::{Duration, Instant};
 
@@ -59,6 +59,7 @@ fn isolated_ba_queue() {
     let links = Links {
         tap: File::open("/dev/null").unwrap(),
         packet: PacketSocket::open_bound("hytbench0").unwrap(),
+        return_tx: None,
         self_addr: SRC, anchor_channel: 149, monitor_iface: "hytbench0".into(),
         host_iface: "hytbench1".into(), pcap: None,
     };
@@ -247,6 +248,7 @@ fn isolated_tls_stack() {
     let links = |iface: &str, addr, env| Links {
         tap: tap_from_env(env),
         packet: open_monitor_packet(iface, Some("short")).unwrap(),
+        return_tx: None,
         self_addr: addr, anchor_channel: 149, monitor_iface: iface.into(),
         host_iface: "local".into(), pcap: None,
     };
@@ -278,6 +280,7 @@ fn isolated_pairs() {
     let links = Links {
         tap: File::open("/dev/null").unwrap(),
         packet: PacketSocket::open_bound("hytbench0").unwrap(),
+        return_tx: None,
         self_addr: SRC, anchor_channel: 149, monitor_iface: "hytbench0".into(),
         host_iface: "hytbench1".into(), pcap: None,
     };
@@ -682,4 +685,31 @@ fn isolated_rx_bursts() {
         eprintln!("batch={batch} frames={COUNT} reads={calls} read_us={} decode_us={} drops={drops}",
                   elapsed.as_micros(), decoded.as_micros());
     }
+}
+#[test]
+#[ignore = "requires an isolated network namespace with only lo, brought up"]
+fn isolated_rx_return_packet_socket() {
+    assert_eq!(std::env::var("HYTSIDROP_RETURN_NETNS").as_deref(), Ok("1"));
+    // An unprivileged network namespace can still see the host's sysfs mount.
+    let devices = std::fs::read_to_string("/proc/net/dev").unwrap();
+    let names: Vec<_> = devices.lines().skip(2)
+        .filter_map(|line| line.split_once(':').map(|(name, _)| name.trim()))
+        .collect();
+    assert_eq!(names, ["lo"]);
+
+    let monitor = open_monitor_packet("lo", Some("1")).unwrap();
+    let bytes = monitor.send_buffer_bytes().unwrap();
+    let tx = ReturnTx::open(os::netdev::ifindex("lo") as i32, bytes).unwrap();
+    assert_eq!(tx.packet.send_buffer_bytes(), Ok(bytes));
+
+    let mut frame = [0x42; 60];
+    frame[..14].copy_from_slice(&[2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1, 0x88, 0xb5]);
+    assert_eq!(tx.packet.send_tx(tx.ifindex, &frame), Ok(frame.len()));
+    let mut fds = [libc::pollfd { fd: monitor.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+    assert_eq!(poll_tx(&mut fds, 1000, None), 1);
+    assert_eq!(fds[0].revents, libc::POLLIN);
+    let mut received = [0; 60];
+    assert_eq!(monitor.recv(&mut received), Ok(frame.len()));
+    assert_eq!(received, frame);
+    assert!(crate::rx_metrics::is_would_block(tx.packet.recv(&mut received).unwrap_err().errno()));
 }

@@ -196,6 +196,9 @@ check_rtw_probe() {
                 if [[ ${rx_release:-} ]]; then
                     core_init=rtw_core_init_awdl_rx_ack
                     modinfo -F parm "$ko" | grep -E '^awdl_rx_ack_release:' >/dev/null || return 1
+                    if [[ ${rx_urbs:-} ]]; then
+                        modinfo -F parmtype "$ko" | grep -Fx 'awdl_rx_ack_no_ba:bool' >/dev/null || return 1
+                    fi
                 fi
                 modinfo -F parm "$ko" | grep -E '^awdl_ba_usb_release:' >/dev/null || return 1
                 modinfo -F parm "$ko" | grep -E '^awdl_ba_report_diag:' >/dev/null || return 1
@@ -271,9 +274,15 @@ load_rtw_probe() {
     esac
     case ${6:-} in
         '') ;;
-        4|12) [[ ${5:-} == 1 ]] || return 1 ;;
+        4|12) [[ ${5:-} == 1 && ${7:-0} =~ ^[01]$ ]] || return 1
+              core_options+=("awdl_rx_ack_no_ba=${7:-0}") ;;
         *) return 1 ;;
     esac
+    [[ ${6:-} || ${7:-0} == 0 ]] || return 1
+    if [[ ${8:-0} != 0 ]]; then
+        [[ $8 == 1 && ${7:-0} == 1 ]] || return 1
+        core_options+=(awdl_nonqos_no_ba=1)
+    fi
     insmod "$dir/rtw88_core.ko" "${core_options[@]}" || return 1
     for m in "${rtw_probe_stack[@]:1}"; do
         if [[ $m == rtw88_usb && ${6:-} ]]; then
@@ -322,6 +331,10 @@ start_ba_trace() {
     for event in "${ba_events[@]}"; do
         dir=$trace_dir/events/mac80211/$event
         filter='tid == 3'
+        # TID 0 API calls can be per packet; retain actual driver transitions.
+        if [[ ${rx_urbs:-} && $event == drv_ampdu_action ]]; then
+            filter='(tid == 0 || tid == 3)'
+        fi
         if [[ $event == awdl_tx_ba || $event == drv_ampdu_action ]]; then
             filter+=" && wiphy_name == \"$phy\""
         fi
@@ -337,7 +350,7 @@ stop_ba_trace() {
     printf '0\n' > "$trace_dir/tracing_on" || return 1
     if [[ -f $state/trace-peer ]]; then
         peer=$(< "$state/trace-peer")
-        log 'BA kernel: instantánea TID 3 (traza monotónica; ausencia no prueba ausencia por aire)'
+        log 'BA kernel: instantánea de agregación (traza monotónica; ausencia no prueba ausencia por aire)'
         grep -F -- " sta:$peer " "$trace_dir/trace" || rc=$?
         case $rc in
             1) log 'BA kernel: sin eventos para el par';;
@@ -533,7 +546,7 @@ if report.get("alta") is not True:
 
 main() {
     local mode=${1:-check} script repo ko binary uuid path pid file environment args uid pin
-    local rx_release="" expected_rx_release=N rx_urbs=""
+    local rx_release="" expected_rx_release=N rx_urbs="" rx_no_ba=0 expected_no_ba=N
     local sgi_mode="" expected_sgi=N from_fast=0 label_conf=$previous label_bin=$previous_filin
     local ba_batch=0 ba_refill=0 ba_window=0 release_mode="" expected_release=N rtw_probe=0 pollout_qos=0 ht40_mcs7=0 rtw_dir rtw_base expect_ht40=N m
     if [[ $mode == restore-auto ]]; then
@@ -542,7 +555,7 @@ main() {
         return
     fi
     if [[ $mode == restore ]]; then restore; return; fi
-    [[ $mode == check || $mode == run ]] || die 'Uso: ensayo_ba.sh {check | run UID PIN_SHA256} [--from-fast] [--rx-batch8] [--rx-ack-buffer] [--rx-ack-control | --rx-ack-release [--rx-urbs=4|--rx-urbs=12]] [--rtw88-probe [--pollout-qos | --ht40-mcs7 [(--usb-control | --usb-release) [--sgi-control | --sgi40]] [--ba-window] [--ba-refill] [--ba-batch10]]] | restore'
+    [[ $mode == check || $mode == run ]] || die 'Uso: ensayo_ba.sh {check | run UID PIN_SHA256} [--from-fast] [--rx-batch8] [--rx-ack-buffer] [--rx-ack-control | --rx-ack-release [--rx-urbs=4|--rx-urbs=12 [--rx-ack-no-ba]]] [--rtw88-probe [--pollout-qos | --ht40-mcs7 [(--usb-control | --usb-release) [--sgi-control | --sgi40]] [--ba-window] [--ba-refill] [--ba-batch10]]] | restore'
     local video_sha='' manual=0 ba_start=0 rx_batch=0 rx_ack_buffer=0
     if (( $# )); then shift; fi
     if [[ $mode == run ]]; then
@@ -561,6 +574,9 @@ main() {
             --ba-start) (( ! ba_start )) || die 'Opción repetida: --ba-start'; ba_start=1 ;;
             --rx-batch8) (( ! rx_batch )) || die 'Opción repetida: --rx-batch8'; rx_batch=1 ;;
             --rx-ack-buffer) (( ! rx_ack_buffer )) || die 'Opción repetida: --rx-ack-buffer'; rx_ack_buffer=1 ;;
+            --rx-ack-no-ba)
+                ((rx_no_ba == 0)) || die 'Opción --rx-ack-no-ba repetida'
+                rx_no_ba=1 expected_no_ba=Y ;;
             --rx-urbs=4|--rx-urbs=12)
                 [[ -z $rx_urbs ]] || die 'Selecciona una única profundidad USB RX'
                 rx_urbs=${1#*=} ;;
@@ -596,6 +612,7 @@ main() {
         [[ -z $sgi_mode ]] || die 'La liberación de ACK es incompatible con SGI'
     fi
     [[ -z $rx_urbs || $rx_release == 1 ]] || die '--rx-urbs requiere --rx-ack-release'
+    [[ $rx_no_ba == 0 || $rx_urbs ]] || die '--rx-ack-no-ba requiere --rx-urbs'
     [[ $ba_refill == 0 || $release_mode == release ]] || die '--ba-refill requiere --usb-release'
     [[ $ba_batch == 0 || $release_mode == release ]] || die '--ba-batch10 requiere --usb-release'
     (( ! ba_start || ba_batch )) || die '--ba-start requiere --ba-batch10'
@@ -614,7 +631,7 @@ main() {
         if [[ $rx_release ]]; then rtw_base=$repo/target/diagnostico/rtw88-rx-ack; fi
         if [[ $rx_urbs ]]; then
             ko=$repo/target/diagnostico/mac80211-rx-ack-queues/mac80211/net/mac80211/mac80211.ko
-            rtw_base=$repo/target/diagnostico/rtw88-rx-multi
+            rtw_base=$repo/target/diagnostico/rtw88-rx-ack-no-ba
         fi
         rtw_dir=$rtw_base/rtw88/drivers/net/wireless/realtek/rtw88
     fi
@@ -723,12 +740,14 @@ main() {
     [[ -e $params/ibss_tx_ba && $(< "$params/ibss_sta_register") == Y && -z $(< "$params/ibss_tx_ba") ]] ||
         die 'El módulo experimental no arrancó con parámetros esperados'
     if ((rtw_probe)); then
-        load_rtw_probe "$state/rtw88" "$ht40_mcs7" "$release_mode" "$sgi_mode" "$rx_release" "$rx_urbs" || die 'No se pudo cargar el juego rtw88 experimental'
+        load_rtw_probe "$state/rtw88" "$ht40_mcs7" "$release_mode" "$sgi_mode" "$rx_release" "$rx_urbs" "$rx_no_ba" || die 'No se pudo cargar el juego rtw88 experimental'
         if [[ $rx_urbs ]]; then
             [[ -r $rx_queues_param && $(< "$rx_queues_param") == Y &&
                -r $rx_urbs_param && $(< "$rx_urbs_param") == "$rx_urbs" ]] ||
                 die 'Modo de colas RX inesperado'
-            log "BA RX: awdl_rx_urbs=$rx_urbs awdl_rx_ack_queues=Y"
+            [[ $(< /sys/module/rtw88_core/parameters/awdl_rx_ack_no_ba) == "$expected_no_ba" ]] ||
+                die 'Modo BA de ACK de retorno inesperado'
+            log "BA RX: awdl_rx_urbs=$rx_urbs awdl_rx_ack_queues=Y awdl_rx_ack_no_ba=$expected_no_ba"
         fi
         [[ -r $rtw_param && $(< "$rtw_param") == Y ]] || die 'Sonda rtw88 no activada'
         if ((ht40_mcs7)); then expect_ht40=Y; fi

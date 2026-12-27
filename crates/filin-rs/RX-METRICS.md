@@ -88,6 +88,24 @@ Si ese despertar vuelve a dar `EAGAIN`, se deja de pedir `POLLOUT` para esa tram
 
 **Prueba A/B:** repite la misma recepción con y sin la variable, manteniendo fijo el `SO_SNDBUF` efectivo. Compara los despertares útiles frente al total de despertares exclusivos, `would_block` por inyección primaria, los tiempos de retención por causa, el uso de CPU y el tiempo de transferencia. Para volver al comportamiento por defecto, quita la variable al siguiente arranque.
 
+## Ensayo optativo de socket de retorno separado
+
+En la carga del 27 de diciembre a las 09:35:25 (Bogotá), `/Upload` guardó 279 394 207 bytes en 34,480 s (8,103 MB/s). Las 345 ventanas `277000..311400` de `rx27retry.json` registraron 37 772 inyecciones de retorno, 26 823 fallos primarios (todos `would_block`), 4 015 retenciones iniciadas, un despertar exclusivo `POLLOUT` útil y ningún descarte de retorno ni del capturador. Las 122 ventanas con `EAGAIN` también aceptaron tramas de retorno. Solo seis ventanas (`279600..280100`) aportaron 8 069 fallos con 743 inyecciones aceptadas. El tiempo de retención completado fue 8,508 s atribuido a `would_block` y 0,452 s a la puerta AWDL. Los reintentos antes de `poll` y después de RX pueden hacer crecer el contador varias veces por trama; los errores son reales, pero su número no mide cuántas tramas se quedaron esperando ni dónde se retuvieron los SKB. El diario confirma el armado del flujo a las 09:35:26; el armado por sí solo no cuantifica qué ACK quedaron cubiertos por la liberación USB.
+
+`HYTSIDROP_RX_RETURN_SOCKET_EXPERIMENT=1` abre un AF_PACKET RAW de solo envío (sin registro RX) para las tramas unicast IPv6/TCP que salen del TAP con puerto origen `8771`, incluidas las copias de reintento configuradas. El socket se verifica con el mismo `SO_SNDBUF` efectivo inicial del monitor; el resto de tráfico sigue usando el monitor. Ambos inyectan por la misma interfaz con las mismas tramas y programación AWDL. El retorno conserva el único slot pendiente de filin, incluso ante `EAGAIN`. Si el ensayo `HYTSIDROP_TX_POLLOUT_EXPERIMENT=1` también está activo, `POLLOUT` del retorno se pide al socket que intentó enviarlo. El log `AWDL TCP return socket enabled` confirma el aislamiento y el tamaño. Si no se puede abrir o igualar el tamaño, se registra el motivo y se usa el socket compartido. Quitar la variable al siguiente arranque restaura el control.
+
+Para comparar A/B/A, mantener 524 288 bytes efectivos, el mismo `POLLOUT`, la misma configuración de liberación USB y BA, y comprobar que la sonda cubra el flujo durante cada carga. Comparar fallos por inyección, retención por causa, tiempo e integridad del archivo, descartes y deltas de selección, finalización USB y cola TXQ. Si bajan los fallos y la retención con aislamiento, es evidencia de competencia por el presupuesto del socket compartido; si persisten, buscar retenciones del propio retorno hasta USB, fuera de la cobertura del selector o en etapas posteriores. La variante aumenta el presupuesto combinado de los dos sockets, no separa las colas del driver o de la radio y puede hacer visibles más ecos TX en las estadísticas del monitor. Un cambio en el contador sin mejora de retención o caudal no demuestra una mejora de la recepción.
+
+La prueba local de AF_PACKET comprueba el tamaño efectivo, el envío y la ausencia de recepción en el socket separado, usando solo `lo` en un espacio de red privado:
+
+```sh
+unshare --user --map-root-user --net sh -ec '
+  ip link set lo up
+  HYTSIDROP_RETURN_NETNS=1 cargo test --offline -p filin-rs --lib \
+    runtime::queue_bench::isolated_rx_return_packet_socket -- --ignored --exact
+'
+```
+
 ## Por qué no sustituir ACK TCP pendientes en el TAP
 
 La [tercera recepción](../../docs/velocidad-airdrop.md#tercera-recepción-con-512-kib-y-pollout) registró 3,36 MB/s y ningún despertar exclusivo por `POLLOUT`. La retención posterior a `EAGAIN` mide cuánto tiempo permaneció pendiente una trama, no cuántos ACK estaban en el TAP ni cuántos eran sustituibles. `return_bare_acks` incluye ACK sin carga que pueden llevar opciones (incluido SACK) y marcas ECN; no es un contador de candidatos a sustitución.

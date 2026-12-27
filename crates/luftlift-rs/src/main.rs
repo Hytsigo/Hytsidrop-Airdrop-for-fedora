@@ -26,7 +26,7 @@ use std::time::Duration;
 type GoodbyeHandler = Arc<Mutex<Option<Box<dyn Fn() + Send>>>>;
 
 #[derive(Parser)]
-#[command(name = "luftlift", about = "AirDrop receiver (port of opendrop)")]
+#[command(name = "luftlift", version, about = "AirDrop receiver (port of opendrop)")]
 struct Cli {
     /// Network interface to bind (e.g. awdl0).
     #[arg(short, long, default_value = "awdl0")]
@@ -285,7 +285,7 @@ fn mdns_announce_supervisor(
 ) {
     let mdns_cfg = mdns::MdnsConfig {
         computer_name: base_name.to_string(),
-        service_id: mdns::generate_service_id(),
+        service_id: mdns::receiver_service_id(std::env::var("HYTSIDROP_MDNS_ID").ok()),
         port: 8771,
         flags,
     };

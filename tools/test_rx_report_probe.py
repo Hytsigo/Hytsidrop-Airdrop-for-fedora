@@ -39,6 +39,7 @@ class ReportProbeTest(unittest.TestCase):
     def test_missing_probe_does_not_end_registration(self):
         server, client, probe = MagicMock(), MagicMock(), MagicMock()
         probe.sample.side_effect = [None, OSError()]
+        probe.disarm.side_effect = OSError(19, "device removed")
         server.__enter__.return_value = server
         server.accept.side_effect = [TimeoutError(), (client, None), TimeoutError()]
         client.recv.return_value = b"estado"
@@ -121,6 +122,19 @@ class FlowTest(unittest.TestCase):
             self.assertEqual(first.args[0], probe.mac_flow_path)
             self.assertEqual(second.args, (probe.flow_path, first.args[1]))
             self.assertEqual(rollback.args, (probe.mac_flow_path, "off\n"))
+
+    def test_idle_station_warning_once_without_peer_details(self):
+        selection = dict(mac="02:00:00:00:00:02", address="fe80::2", port=8770)
+        for failure in (MagicMock(returncode=1), FileNotFoundError()):
+            probe = ba.ReportProbe("phy1", 12)
+            with (patch.object(ba.subprocess, "check_output", return_value=""),
+                  patch.object(ba.subprocess, "run", side_effect=[MagicMock(returncode=0), failure]) as iw,
+                  patch("builtins.print") as out):
+                for t in (1, 2, 6, 12):
+                    probe.update_flow(t, selection)
+                self.assertEqual(iw.call_count, 2)
+                out.assert_called_once()
+                self.assertNotIn(selection["mac"], str(out.call_args))
 
     def test_both_probes_disarm_after_write_failure(self):
         probe = ba.ReportProbe("phy1", 4)

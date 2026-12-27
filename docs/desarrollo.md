@@ -48,6 +48,10 @@ TMPDIR="$PWD/target" cargo test --locked -p luftlift-rs afio_video_15gb -- --ign
 
 Las dos últimas pruebas escriben unos 600 MiB y 15 GB temporales respectivamente. Son opcionales.
 
+## Configuración de la versión 0.2.0
+
+Para equipos con los módulos preparados y el teléfono vinculado, consulta el [perfil USB bidireccional](usb-bidireccional.md). La sección siguiente documenta la versión anterior. No combines los ensayos temporales con la sesión bidireccional.
+
 ## Qué estaba instalado al crear la base
 
 El equipo de referencia usaba Fedora 43 con kernel `7.3.4-100.fc43.x86_64`, RTL8821CU USB en 149/HT40+, `mon0` con MTU 3900 y la conexión habitual por `wlo1`. La interfaz se abría manualmente. El adaptador interno permanecía disponible para Internet.

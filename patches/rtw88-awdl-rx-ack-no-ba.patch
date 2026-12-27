@@ -1,0 +1,107 @@
+diff --git a/drivers/net/wireless/realtek/rtw88/main.h b/drivers/net/wireless/realtek/rtw88/main.h
+--- a/drivers/net/wireless/realtek/rtw88/main.h
++++ b/drivers/net/wireless/realtek/rtw88/main.h
+@@ -2171,6 +2171,7 @@
+ 		spinlock_t lock;
+ 		struct rtw_awdl_rx_ack_flow flow;
+ 		atomic64_t matched, skip_owner, skip_feedback, selected;
++		atomic64_t ba_candidate, ba_skipped;
+ 		atomic64_t usb_ok, usb_err, usb_submit_err, sock_truesize;
+ 		atomic64_t report_queued, report_c2h, report_purged;
+ 		atomic64_t last_purge_ns, purge_age[12];
+diff --git a/drivers/net/wireless/realtek/rtw88/tx.c b/drivers/net/wireless/realtek/rtw88/tx.c
+--- a/drivers/net/wireless/realtek/rtw88/tx.c
++++ b/drivers/net/wireless/realtek/rtw88/tx.c
+@@ -32,6 +32,9 @@
+ MODULE_PARM_DESC(awdl_ba_usb_release, "Retire AWDL BA HT40 monitor data at USB completion without TX feedback");
+ 
+ static bool awdl_rx_ack_release;
++static bool awdl_rx_ack_no_ba;
++module_param(awdl_rx_ack_no_ba, bool, 0444);
++MODULE_PARM_DESC(awdl_rx_ack_no_ba, "Skip new BA triggers from selected TID 0 AWDL return ACKs");
+ module_param(awdl_rx_ack_release, bool, 0444);
+ MODULE_PARM_DESC(awdl_rx_ack_release, "Retire the armed AWDL TCP ACK flow at USB completion (otherwise observe)");
+ 
+@@ -206,6 +209,8 @@
+ 
+ #define RX_ACK_PRINT(field) seq_printf(m, "rx_ack_" #field " %lld\n", atomic64_read(&p->field))
+ 	RX_ACK_PRINT(matched);
++	RX_ACK_PRINT(ba_candidate);
++	RX_ACK_PRINT(ba_skipped);
+ 	RX_ACK_PRINT(skip_owner);
+ 	RX_ACK_PRINT(skip_feedback);
+ 	RX_ACK_PRINT(selected);
+@@ -1011,31 +1016,41 @@
+ 	ieee80211_free_txskb(rtwdev->hw, skb);
+ }
+ 
+-static void rtw_txq_check_agg(struct rtw_dev *rtwdev,
+-			      struct rtw_txq *rtwtxq,
+-			      struct sk_buff *skb)
++static bool rtw_txq_check_agg(struct rtw_txq *rtwtxq, struct sk_buff *skb)
+ {
+ 	struct ieee80211_txq *txq = rtwtxq_to_txq(rtwtxq);
+ 	struct ieee80211_tx_info *info;
+-	struct rtw_sta_info *si;
+ 
+ 	if (test_bit(RTW_TXQ_AMPDU, &rtwtxq->flags)) {
+ 		info = IEEE80211_SKB_CB(skb);
+ 		info->flags |= IEEE80211_TX_CTL_AMPDU;
+-		return;
++		return false;
+ 	}
+ 
+ 	if (skb_get_queue_mapping(skb) == IEEE80211_AC_VO)
+-		return;
++		return false;
+ 
+ 	if (test_bit(RTW_TXQ_BLOCK_BA, &rtwtxq->flags))
+-		return;
++		return false;
+ 
+ 	if (unlikely(skb->protocol == cpu_to_be16(ETH_P_PAE)))
+-		return;
+-
+-	if (!txq->sta)
+-		return;
++		return false;
++
++	return txq->sta != NULL;
++}
++
++static void rtw_txq_start_ba(struct rtw_dev *rtwdev, struct ieee80211_txq *txq,
++			     bool selected)
++{
++	struct rtw_sta_info *si;
++
++	if (selected && txq->tid == 0) {
++		atomic64_inc(&rtwdev->awdl_rx_ack.ba_candidate);
++		if (awdl_rx_ack_no_ba) {
++			atomic64_inc(&rtwdev->awdl_rx_ack.ba_skipped);
++			return;
++		}
++	}
+ 
+ 	si = (struct rtw_sta_info *)txq->sta->drv_priv;
+ 	set_bit(txq->tid, si->tid_ba);
+@@ -1117,13 +1132,18 @@
+ 	struct rtw_tx_pkt_info pkt_info = {0};
+ 	int ret;
+ 
+-	rtw_txq_check_agg(rtwdev, rtwtxq, skb);
++	bool start_ba = rtw_txq_check_agg(rtwtxq, skb);
++	bool selected;
++
+ 	rtw_tx_pkt_info_update(rtwdev, &pkt_info, txq->sta, skb);
+ 	if (rtw_awdl_ba_match(rtwdev, skb, 0)) {
+ 		atomic64_inc(&rtwdev->awdl_ba.from_txq);
+ 		rtw_awdl_ba_select_ht40(rtwdev, txq, skb, &pkt_info);
+ 	}
+-	if (!rtw_awdl_rx_ack_select(rtwdev, txq->sta, skb, &pkt_info))
++	selected = rtw_awdl_rx_ack_select(rtwdev, txq->sta, skb, &pkt_info);
++	if (start_ba)
++		rtw_txq_start_ba(rtwdev, txq, selected);
++	if (!selected)
+ 		rtw_awdl_txq_report(rtwdev, skb, &pkt_info);
+ 	ret = rtw_hci_tx_write(rtwdev, &pkt_info, skb);
+ 	if (ret) {
