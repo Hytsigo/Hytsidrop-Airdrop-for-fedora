@@ -106,3 +106,19 @@ rx_flags=("${rx_base[@]}" --from-fast --ba-batch10 --ba-window --ba-start --rx-b
 [[ $(main check "${rx_flags[@]}" --rx-ack-control) == 0-N ]]
 [[ $(main run 1000 "$pin" "${rx_flags[@]}" --rx-ack-release) == 1-Y ]]
 echo 'OK: control y variante de liberación de ACK comparten módulos'
+
+reject 'requiere --rx-ack-release' check --rx-urbs=4
+reject 'requiere --rx-ack-release' check "${rx_flags[@]}" --rx-ack-control --rx-urbs=12
+reject 'única profundidad' check --rx-urbs=4 --rx-urbs=12
+reject 'desconocido' check --rx-urbs=24
+check_artifacts() {
+    [[ $1 == */mac80211-rx-ack-queues/mac80211/net/mac80211/mac80211.ko &&
+       $rtw_dir == */rtw88-rx-multi/rtw88/drivers/net/wireless/realtek/rtw88 ]] || die 'Árbol de colas RX inesperado'
+    printf '%s-%s\n' "$rx_urbs" "$rx_release"
+    exit 0
+}
+for depth in 4 12; do
+    [[ $(main check "${rx_flags[@]}" --rx-ack-release --rx-urbs="$depth") == "$depth-1" ]]
+    [[ $(main run 1000 "$pin" "${rx_flags[@]}" --rx-ack-release --rx-urbs="$depth") == "$depth-1" ]]
+done
+echo 'OK: colas ACK con 4 o 12 lecturas USB'

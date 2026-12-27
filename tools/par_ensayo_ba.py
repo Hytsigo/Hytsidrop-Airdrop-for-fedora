@@ -309,11 +309,37 @@ class ReportProbe:
               "rx_ack_report_queued", "rx_ack_report_c2h", "rx_ack_report_purged",
               "rx_ack_last_purge_ns")
 
-    def __init__(self, phy):
+    usb_fields = ("rx_urbs", "rx_flight", "rx_peak", "rx_depth", "rx_ok", "rx_bytes",
+                  "rx_empty", "rx_errors", "rx_submit_errors", "rx_overflow", "rx_retry_count")
+    stop_fields = tuple(f"hwq_stop_{reason}_{unit}"
+                        for reason in ("driver", "ps", "csa", "aggregation", "suspend",
+                                       "skb_add", "offchannel", "flush", "tdls_teardown",
+                                       "reserve_tid", "iftype_change")
+                        for unit in ("ns", "count"))
+    mac_fields = ("armed", "generation", "sample_ns", "monitor_in", "txq_enqueued",
+                  "txq_dequeued", "driver_txq", "driver_direct", "direct_pending", "sta_ps_buffered",
+                  "hwq_stop_mask", "txq_block_aql", "txq_block_stop",
+                  "sched_block_aql", "sched_block_deficit", "monitor_ready", "fq_dropped",
+                  "txq_wake", "txq_block_hw", "txq_present", "txq_depth", "txq_stopped",
+                  "txq_dirty", "sta_ps_mask", "queue_mismatch", "txq_sojourn_max_us",
+                  "txq_sojourn_ge_100ms", "txq_sojourn_ge_500ms") + stop_fields
+
+    def __init__(self, phy, urbs=None):
         if not re.fullmatch(r"phy[0-9]+", phy):
             raise ValueError("PHY de la sonda inválido")
+        if urbs not in (None, 4, 12):
+            raise ValueError("profundidad USB inválida")
+        self.urbs = urbs
         self.path = Path("/sys/kernel/debug/ieee80211") / phy / "rtw88_awdl_ba_tx"
         self.flow_path = self.path.with_name("rtw88_awdl_rx_ack_flow")
+        self.mac_flow_path = self.path.with_name("mac80211_awdl_rx_ack_flow")
+        self.sources = [(self.path, self.fields)]
+        if urbs:
+            self.sources.extend([
+                (self.path.with_name("rtw88_awdl_rx_usb"), self.usb_fields),
+                (self.path.with_name("mac80211_awdl_rx_ack_queues"), self.mac_fields),
+            ])
+            self.fields = self.fields + self.usb_fields + self.mac_fields
         self.active = None
         self.next_flow = 0
         self.next_sample = 0
@@ -344,13 +370,24 @@ class ReportProbe:
             return
         addr, port = flow
         record = f'{mon["index"]} {mon["mac"]} {selection["mac"]} {addr} {peer} {port}\n'
-        self.flow_path.write_text(record, encoding="ascii")
+        if self.urbs:
+            self.mac_flow_path.write_text(record, encoding="ascii")
+        try:
+            self.flow_path.write_text(record, encoding="ascii")
+        except OSError:
+            if self.urbs:
+                self.mac_flow_path.write_text("off\n", encoding="ascii")
+            raise
         self.active = flow
         print(f"RX rtw88: flujo de retorno activo mono_ms={int(time.monotonic() * 1000)}", flush=True)
 
     def disarm(self):
         if self.active is not None:
-            self.flow_path.write_text("off\n", encoding="ascii")
+            try:
+                self.flow_path.write_text("off\n", encoding="ascii")
+            finally:
+                if self.urbs:
+                    self.mac_flow_path.write_text("off\n", encoding="ascii")
             self.active = None
             print(f"RX rtw88: flujo de retorno desactivado mono_ms={int(time.monotonic() * 1000)}", flush=True)
 
@@ -359,15 +396,19 @@ class ReportProbe:
             return
         self.next_sample = now + 0.1
         counters = {}
-        with self.path.open(encoding="ascii") as stream:
-            for line in stream:
-                key, _, value = line.strip().partition(" ")
-                if key in self.fields:
-                    if key in counters or not value.isdecimal():
-                        raise ValueError("contador de sonda inválido")
-                    counters[key] = int(value)
+        for path, fields in self.sources:
+            with path.open(encoding="ascii") as stream:
+                for line in stream:
+                    key, _, value = line.strip().partition(" ")
+                    if key in fields:
+                        if key in counters or not value.isdecimal():
+                            raise ValueError("contador de sonda inválido")
+                        counters[key] = int(value)
         if len(counters) != len(self.fields):
             raise ValueError("sonda incompleta")
+        if self.urbs and (counters["rx_urbs"] != self.urbs or
+                          counters["armed"] != int(self.active is not None)):
+            raise ValueError("configuración de las colas RX inesperada")
         self.rows.append([int(now * 1000), *(counters[k] for k in self.fields)])
         if len(self.rows) >= 10:
             self.flush()
@@ -633,6 +674,7 @@ def main():
     alta.add_argument("uid", type=int)
     alta.add_argument("selection", type=Path)
     alta.add_argument("--rx-probe-phy")
+    alta.add_argument("--rx-urbs", type=int, choices=(4, 12))
     profile = alta.add_mutually_exclusive_group()
     profile.add_argument('--video-sha256', type=pin_format)
     profile.add_argument('--manual', action='store_true')
@@ -649,7 +691,9 @@ def main():
         elif args.mode == "servir-alta":
             if os.geteuid() != 0 or args.uid <= 0:
                 raise ValueError("se requiere un servicio root y un UID local no root")
-            probe = ReportProbe(args.rx_probe_phy) if args.rx_probe_phy is not None else None
+            if args.rx_urbs and not (args.rx_probe_phy and args.manual):
+                raise ValueError("colas RX solo con sonda y recepción manual")
+            probe = ReportProbe(args.rx_probe_phy, args.rx_urbs) if args.rx_probe_phy is not None else None
             try:
                 if probe is not None:
                     probe.sample(time.monotonic())  # Require all counters before announcing ALTA OK.

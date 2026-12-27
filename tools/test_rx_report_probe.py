@@ -103,3 +103,53 @@ class FlowTest(unittest.TestCase):
                 probe.update_flow(2, selection)
             self.assertIsNone(probe.active)
             write.assert_called_with("off\n", encoding="ascii")
+
+    def test_partial_arm_rolls_back_mac80211(self):
+        probe = ba.ReportProbe("phy1", 12)
+        identity = {"phy": "/sys/example/phy1",
+                    "links": {"mon0": {"mac": "02:00:00:00:00:01", "index": 4}}}
+        selection = dict(identity=identity, mac="02:00:00:00:00:02", address="fe80::2", port=8770)
+        with (patch.object(ba, "interface_identity", return_value=identity),
+              patch.object(ba.subprocess, "check_output", return_value=self.row),
+              patch.object(ba.Path, "read_text", return_value=self.binding),
+              patch.object(ba.Path, "write_text", autospec=True,
+                           side_effect=[1, OSError(), 4]) as write):
+            with self.assertRaises(OSError):
+                probe.update_flow(1, selection)
+            self.assertIsNone(probe.active)
+            first, second, rollback = write.call_args_list
+            self.assertEqual(first.args[0], probe.mac_flow_path)
+            self.assertEqual(second.args, (probe.flow_path, first.args[1]))
+            self.assertEqual(rollback.args, (probe.mac_flow_path, "off\n"))
+
+    def test_both_probes_disarm_after_write_failure(self):
+        probe = ba.ReportProbe("phy1", 4)
+        probe.active = ("fe80::1", 41234)
+        with patch.object(ba.Path, "write_text", autospec=True, side_effect=[OSError(), 4]) as write:
+            with self.assertRaises(OSError):
+                probe.disarm()
+            self.assertEqual([c.args for c in write.call_args_list],
+                             [(probe.flow_path, "off\n"), (probe.mac_flow_path, "off\n")])
+
+
+class MultiProbeTest(unittest.TestCase):
+    def test_correlates_only_matching_depth_and_activation(self):
+        for configured, actual, armed in [(4, 4, 0), (12, 12, 0), (12, 4, 0), (4, 4, 1)]:
+            probe = ba.ReportProbe("phy5", configured)
+            values = {"armed": armed, "rx_urbs": actual, "monitor_in": 28, "rx_ok": 7}
+            files = {path: [f"{k} {values.get(k, 0)}" for k in fields] + ["unrelated 31"]
+                     for path, fields in probe.sources}
+            with patch.object(ba.Path, "open", autospec=True) as stream:
+                stream.side_effect = lambda p, **kw: MagicMock(__enter__=lambda _: files[p])
+                if configured != actual or armed:
+                    with self.assertRaises(ValueError):
+                        probe.sample(47)
+                    self.assertEqual(probe.rows, [])
+                else:
+                    probe.sample(47)
+                    row = dict(zip(probe.fields, probe.rows[0][1:], strict=True))
+                    self.assertEqual(row["monitor_in"], 28)
+                    self.assertEqual(row["rx_ok"], 7)
+                    self.assertNotIn("unrelated", row)
+        with self.assertRaises(ValueError):
+            ba.ReportProbe("phy5", 64)

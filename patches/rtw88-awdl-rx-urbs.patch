@@ -1,0 +1,239 @@
+--- a/drivers/net/wireless/realtek/rtw88/usb.c
++++ b/drivers/net/wireless/realtek/rtw88/usb.c
+@@ -2,7 +2,9 @@
+ /* Copyright(c) 2018-2019  Realtek Corporation
+  */
+ 
++#include <linux/debugfs.h>
+ #include <linux/module.h>
++#include <linux/seq_file.h>
+ #include <linux/usb.h>
+ #include <linux/mutex.h>
+ #include <net/sock.h>
+@@ -21,6 +23,33 @@
+ MODULE_PARM_DESC(switch_usb_mode,
+ 		 "Set to N to disable switching to USB 3 mode to avoid potential interference in the 2.4 GHz band (default: Y)");
+ 
++/* Compare queue depths on one bulk IN endpoint. Keep the same ordered
++ * consumer, RX aggregation policy and maximum size of each transfer.
++ */
++static unsigned int awdl_rx_urbs;
++module_param(awdl_rx_urbs, uint, 0444);
++MODULE_PARM_DESC(awdl_rx_urbs, "8821CU RX requests: 0 default, 4 instrumented, 12 deep");
++
++static int rtw_usb_awdl_rx_show(struct seq_file *m, void *unused)
++{
++	struct rtw_usb *usb = m->private;
++
++	seq_printf(m, "rx_urbs %u\nrx_flight %d\nrx_peak %d\nrx_depth %u\n",
++		   usb->rx_count, atomic_read(&usb->rx_flight),
++		   atomic_read(&usb->rx_peak), skb_queue_len_lockless(&usb->rx_queue));
++#define RX_STAT(field) seq_printf(m, #field " %lld\n", atomic64_read(&usb->field))
++	RX_STAT(rx_ok);
++	RX_STAT(rx_bytes);
++	RX_STAT(rx_empty);
++	RX_STAT(rx_errors);
++	RX_STAT(rx_submit_errors);
++	RX_STAT(rx_overflow);
++	RX_STAT(rx_retry_count);
++#undef RX_STAT
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(rtw_usb_awdl_rx);
++
+ #define RTW_USB_MAX_RXQ_LEN	512
+ 
+ struct rtw_usb_txcb {
+@@ -718,6 +747,8 @@
+ 			break;
+ 
+ 		if (skb_queue_len(&rtwusb->rx_queue) >= RTW_USB_MAX_RXQ_LEN) {
++			if (rtwusb->rx_measure)
++				atomic64_inc(&rtwusb->rx_overflow);
+ 			dev_dbg_ratelimited(rtwdev->dev, "failed to get rx_queue, overflow\n");
+ 			dev_kfree_skb_any(rx_skb);
+ 			continue;
+@@ -786,6 +817,8 @@
+ 	struct sk_buff *rx_skb;
+ 	int error;
+ 
++	if (rtwusb->rx_measure && READ_ONCE(rtwusb->rx_stopping))
++		return;
+ 	rx_skb = skb_dequeue(&rtwusb->rx_free_queue);
+ 	if (!rx_skb)
+ 		rx_skb = alloc_skb(RTW_USB_MAX_RECVBUF_SZ, gfp);
+@@ -803,8 +836,15 @@
+ 			  rxcb->rx_skb->data, RTW_USB_MAX_RECVBUF_SZ,
+ 			  rtw_usb_read_port_complete, rxcb);
+ 
++	/* Completion can run before usb_submit_urb returns. */
++	if (rtwusb->rx_measure)
++		atomic_inc(&rtwusb->rx_flight);
+ 	error = usb_submit_urb(rxcb->rx_urb, gfp);
+ 	if (error) {
++		if (rtwusb->rx_measure) {
++			atomic_dec(&rtwusb->rx_flight);
++			atomic64_inc(&rtwusb->rx_submit_errors);
++		}
+ 		skb_queue_tail(&rtwusb->rx_free_queue, rxcb->rx_skb);
+ 
+ 		if (error != -ENODEV)
+@@ -819,6 +859,10 @@
+ 
+ try_later:
+ 	rxcb->rx_skb = NULL;
++	if (rtwusb->rx_measure) {
++		atomic64_inc(&rtwusb->rx_retry_count);
++		set_bit(rxcb - rtwusb->rx_cb, &rtwusb->rx_retry);
++	}
+ 	queue_work(rtwusb->rxwq, &rtwusb->rx_urb_work);
+ }
+ 
+@@ -828,10 +872,12 @@
+ 	struct rx_usb_ctrl_block *rxcb;
+ 	int i;
+ 
+-	for (i = 0; i < RTW_USB_RXCB_NUM; i++) {
++	for (i = 0; i < rtwusb->rx_count; i++) {
+ 		rxcb = &rtwusb->rx_cb[i];
+ 
+-		if (!rxcb->rx_skb)
++		/* Initial submissions for later slots may still be in progress. */
++		if (rtwusb->rx_measure ? test_and_clear_bit(i, &rtwusb->rx_retry) :
++		    !rxcb->rx_skb)
+ 			rtw_usb_rx_resubmit(rtwusb, rxcb, GFP_ATOMIC);
+ 	}
+ }
+@@ -843,6 +889,18 @@
+ 	struct rtw_usb *rtwusb = rtw_get_usb_priv(rtwdev);
+ 	struct sk_buff *skb = rxcb->rx_skb;
+ 
++	if (rtwusb->rx_measure) {
++		if (atomic_dec_and_test(&rtwusb->rx_flight))
++			atomic64_inc(&rtwusb->rx_empty);
++		if (urb->status || urb->actual_length >= RTW_USB_MAX_RECVBUF_SZ ||
++		    urb->actual_length < 24) {
++			atomic64_inc(&rtwusb->rx_errors);
++		} else {
++			atomic64_inc(&rtwusb->rx_ok);
++			atomic64_add(urb->actual_length, &rtwusb->rx_bytes);
++		}
++	}
++
+ 	if (urb->status == 0) {
+ 		if (urb->actual_length >= RTW_USB_MAX_RECVBUF_SZ ||
+ 		    urb->actual_length < 24) {
+@@ -852,6 +910,9 @@
+ 		} else {
+ 			skb_put(skb, urb->actual_length);
+ 			skb_queue_tail(&rtwusb->rx_queue, skb);
++			if (rtwusb->rx_measure)
++				rtw_awdl_ba_peak(&rtwusb->rx_peak,
++						 skb_queue_len_lockless(&rtwusb->rx_queue));
+ 			queue_work(rtwusb->rxwq, &rtwusb->rx_work);
+ 		}
+ 		rtw_usb_rx_resubmit(rtwusb, rxcb, GFP_ATOMIC);
+@@ -883,9 +944,13 @@
+ 	struct rx_usb_ctrl_block *rxcb;
+ 	int i;
+ 
+-	for (i = 0; i < RTW_USB_RXCB_NUM; i++) {
++	for (i = 0; i < rtwusb->rx_count; i++) {
+ 		rxcb = &rtwusb->rx_cb[i];
+-		usb_kill_urb(rxcb->rx_urb);
++		/* Block retries of a cancelled slot until its URB is freed. */
++		if (rtwusb->rx_measure)
++			usb_poison_urb(rxcb->rx_urb);
++		else
++			usb_kill_urb(rxcb->rx_urb);
+ 	}
+ }
+ 
+@@ -894,7 +959,7 @@
+ 	struct rx_usb_ctrl_block *rxcb;
+ 	int i;
+ 
+-	for (i = 0; i < RTW_USB_RXCB_NUM; i++) {
++	for (i = 0; i < rtwusb->rx_count; i++) {
+ 		rxcb = &rtwusb->rx_cb[i];
+ 		usb_kill_urb(rxcb->rx_urb);
+ 		usb_free_urb(rxcb->rx_urb);
+@@ -905,7 +970,7 @@
+ {
+ 	int i;
+ 
+-	for (i = 0; i < RTW_USB_RXCB_NUM; i++) {
++	for (i = 0; i < rtwusb->rx_count; i++) {
+ 		struct rx_usb_ctrl_block *rxcb = &rtwusb->rx_cb[i];
+ 
+ 		rxcb->rtwdev = rtwusb->rtwdev;
+@@ -1094,7 +1159,7 @@
+ 	struct rtw_usb *rtwusb = rtw_get_usb_priv(rtwdev);
+ 	int i;
+ 
+-	for (i = 0; i < RTW_USB_RXCB_NUM; i++) {
++	for (i = 0; i < rtwusb->rx_count; i++) {
+ 		struct rx_usb_ctrl_block *rxcb = &rtwusb->rx_cb[i];
+ 
+ 		rtw_usb_rx_resubmit(rtwusb, rxcb, GFP_KERNEL);
+@@ -1373,6 +1438,16 @@
+ 	rtwusb = rtw_get_usb_priv(rtwdev);
+ 	rtwusb->rtwdev = rtwdev;
+ 
++	rtwusb->rx_count = RTW_USB_RXCB_NUM;
++	if (awdl_rx_urbs && rtwdev->chip->id == RTW_CHIP_TYPE_8821C) {
++		if (awdl_rx_urbs != RTW_USB_RXCB_NUM && awdl_rx_urbs != RTW_USB_RXCB_MAX) {
++			ret = -EINVAL;
++			goto err_release_hw;
++		}
++		rtwusb->rx_count = awdl_rx_urbs;
++		rtwusb->rx_measure = true;
++	}
++
+ 	ret = rtw_usb_alloc_rx_bufs(rtwusb);
+ 	if (ret)
+ 		goto err_release_hw;
+@@ -1422,6 +1497,9 @@
+ 		goto err_destroy_rxwq;
+ 	}
+ 
++	if (rtwusb->rx_measure && !IS_ERR_OR_NULL(hw->wiphy->debugfsdir))
++		debugfs_create_file("rtw88_awdl_rx_usb", 0400, hw->wiphy->debugfsdir,
++				    rtwusb, &rtw_usb_awdl_rx_fops);
+ 	rtw_usb_setup_rx(rtwdev);
+ 
+ 	return 0;
+@@ -1460,6 +1538,8 @@
+ 	rtwdev = hw->priv;
+ 	rtwusb = rtw_get_usb_priv(rtwdev);
+ 
++	if (rtwusb->rx_measure)
++		WRITE_ONCE(rtwusb->rx_stopping, true);
+ 	rtw_usb_cancel_rx_bufs(rtwusb);
+ 
+ 	rtw_unregister_hw(rtwdev, hw);
+--- a/drivers/net/wireless/realtek/rtw88/usb.h
++++ b/drivers/net/wireless/realtek/rtw88/usb.h
+@@ -38,6 +38,7 @@
+ #define RTW_USB_RXAGG_TIMEOUT		10
+ 
+ #define RTW_USB_RXCB_NUM		4
++#define RTW_USB_RXCB_MAX		12
+ #define RTW_USB_RX_SKB_NUM		8
+ 
+ #define RTW_USB_EP_MAX			4
+@@ -82,7 +83,13 @@
+ 	struct sk_buff_head tx_queue[RTW_USB_EP_MAX];
+ 	struct work_struct tx_work;
+ 
+-	struct rx_usb_ctrl_block rx_cb[RTW_USB_RXCB_NUM];
++	struct rx_usb_ctrl_block rx_cb[RTW_USB_RXCB_MAX];
++	unsigned int rx_count;
++	bool rx_measure, rx_stopping;
++	unsigned long rx_retry;
++	atomic_t rx_flight, rx_peak;
++	atomic64_t rx_ok, rx_bytes, rx_empty, rx_errors, rx_submit_errors;
++	atomic64_t rx_overflow, rx_retry_count;
+ 	struct sk_buff_head rx_queue;
+ 	struct sk_buff_head rx_free_queue;
+ 	struct work_struct rx_work;

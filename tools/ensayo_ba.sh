@@ -21,6 +21,8 @@ readonly -a stack=(rtw88_8821cu rtw88_8821ce rtw88_8821c rtw88_usb rtw88_pci rtw
 readonly -a rtw_probe_stack=(rtw88_core rtw88_pci rtw88_usb rtw88_8821c rtw88_8821ce rtw88_8821cu)
 readonly rtw_param=/sys/module/rtw88_core/parameters/awdl_ba_probe
 readonly rtw_ht40_param=/sys/module/rtw88_core/parameters/awdl_ba_ht40_mcs7
+readonly rx_urbs_param=/sys/module/rtw88_usb/parameters/awdl_rx_urbs
+readonly rx_queues_param=$params/awdl_rx_ack_queues
 readonly rtw_rx_param=/sys/module/rtw88_core/parameters/awdl_rx_ack_release
 readonly rtw_sgi_param=/sys/module/rtw88_core/parameters/awdl_ba_sgi40
 readonly rtw_release_param=/sys/module/rtw88_core/parameters/awdl_ba_usb_release
@@ -131,6 +133,10 @@ check_artifacts() {
     grep -qx 'CONFIG_MAC80211_DEBUGFS=y' "$config" &&
         grep -qx '# CONFIG_MODVERSIONS is not set' "$config" &&
         grep -qx '# CONFIG_MODULE_SIG_FORCE is not set' "$config" || die 'Configuración del kernel distinta de la validada'
+    if [[ ${rx_urbs:-} ]]; then
+        modinfo -F parmtype "$ko" | grep -Fx 'awdl_rx_ack_queues:bool' >/dev/null ||
+            die 'Falta la sonda de colas de mac80211'
+    fi
     stock_exports=$(modprobe --show-exports "$stock" | sort)
     exports=$(modprobe --show-exports "$ko" | sort)
     if ((probe)); then
@@ -168,6 +174,9 @@ check_rtw_probe() {
         [[ -f $ko && $(modinfo -F name "$ko") == "$m" &&
            $(modinfo -F vermagic "$ko") == "$(uname -r) "* &&
            $(modinfo -F vermagic "$ko") == "$(modinfo -F vermagic "$stock")" ]] || return 1
+        if [[ $m == rtw88_usb && ${rx_urbs:-} ]]; then
+            modinfo -F parmtype "$ko" | grep -Fx 'awdl_rx_urbs:uint' >/dev/null || return 1
+        fi
         # MODPOST can list mac80211 twice (Fedora symbols and the private export).
         depends=$(modinfo -F depends "$ko" | tr ',' '\n' | sort -u) || return 1
         stock_depends=$(modinfo -F depends "$stock" | tr ',' '\n' | sort -u) || return 1
@@ -260,14 +269,26 @@ load_rtw_probe() {
              core_options+=("awdl_rx_ack_release=$5") ;;
         *) return 1 ;;
     esac
+    case ${6:-} in
+        '') ;;
+        4|12) [[ ${5:-} == 1 ]] || return 1 ;;
+        *) return 1 ;;
+    esac
     insmod "$dir/rtw88_core.ko" "${core_options[@]}" || return 1
     for m in "${rtw_probe_stack[@]:1}"; do
-        insmod "$dir/$m.ko" || return 1
+        if [[ $m == rtw88_usb && ${6:-} ]]; then
+            insmod "$dir/$m.ko" "awdl_rx_urbs=$6" || return 1
+        else
+            insmod "$dir/$m.ko" || return 1
+        fi
     done
 }
 
 experimental_stack_loaded() {
-    [[ -e $params/ibss_sta_register || -e $params/ibss_tx_ba || -e $rtw_param || -e $rtw_ht40_param || -e $rtw_rx_param ]]
+    [[ -e $params/ibss_sta_register || -e $params/ibss_tx_ba ||
+       -e $rtw_param || -e $rtw_ht40_param || -e $rtw_release_param ||
+       -e $rtw_diag_param || -e $rtw_sgi_param || -e $rtw_rx_param ||
+       -e $rx_urbs_param || -e $rx_queues_param ]]
 }
 
 restore_ba_stack() {
@@ -372,9 +393,7 @@ fast_reference() {
 finish_fast() {
     local logs i
     [[ -d $resume && ! -L $resume && -f $resume/fast.conf && ! -e $state &&
-       ! -e $override && ! -e $params/ibss_sta_register && ! -e $params/ibss_tx_ba &&
-       ! -e $rtw_param && ! -e $rtw_ht40_param && ! -e $rtw_release_param &&
-       ! -e $rtw_diag_param && ! -e $rtw_sgi_param && ! -e $rtw_rx_param ]] || die 'Sigue presente el estado BA'
+       ! -e $override ]] && ! experimental_stack_loaded || die 'Sigue presente el estado BA'
     fast_unit && cmp -s "$resume/fast.conf" "$fast_conf" &&
         sha256sum --status -c "$resume/digest" || die 'Cambió la instalación rápida'
     restore_wifi "$(< "$resume/profile")" || die 'wlo1 no recuperó su ruta'
@@ -446,8 +465,8 @@ print("BA filin:", json.dumps({"runtime_ms": window["start_ms"], **window["ba_qo
         restore_wifi "$(< "$state/profile")" || failed=1
         wait_ready || failed=1
         cmp -s "$previous" "$state/99-original" || failed=1
-        [[ $(prop "$usb" BindReadOnlyPaths) == "$previous_filin:$filin_dst:rbind" &&
-            ! -e $params/ibss_sta_register && ! -e $params/ibss_tx_ba && ! -e $rtw_param && ! -e $rtw_ht40_param && ! -e $rtw_release_param && ! -e $rtw_diag_param && ! -e $rtw_sgi_param && ! -e $rtw_rx_param ]] || failed=1
+        [[ $(prop "$usb" BindReadOnlyPaths) == "$previous_filin:$filin_dst:rbind" ]] &&
+            ! experimental_stack_loaded || failed=1
         stock_pollout_env_ok || { log "No se confirmó la ausencia de $pollout_var tras restaurar" >&2; failed=1; }
     fi
     ((failed == 0)) || die "Restauración incompleta; se retiene $state para reintentar"
@@ -502,13 +521,19 @@ if report.get("alta") is not True:
         [[ -w /sys/kernel/debug/ieee80211/$phy/rtw88_awdl_rx_ack_flow &&
            $(< "$rtw_rx_param") == "$expected_rx_release" ]] || die 'Sonda de ACK no disponible'
         video_args+=(--rx-probe-phy "$phy")
+        if [[ ${7:-} ]]; then
+            [[ -w /sys/kernel/debug/ieee80211/$phy/mac80211_awdl_rx_ack_flow &&
+               $(< "$rx_queues_param") == Y && $(< "$rx_urbs_param") == "$7" ]] ||
+                die 'La configuración de las colas RX cambió durante el alta'
+            video_args+=(--rx-urbs "$7")
+        fi
     fi
     python3 -I "$state/par_ensayo_ba.py" servir-alta "$INVOCATION_ID" "$uid" "$state/seleccion.json" "${video_args[@]}"
 }
 
 main() {
     local mode=${1:-check} script repo ko binary uuid path pid file environment args uid pin
-    local rx_release="" expected_rx_release=N
+    local rx_release="" expected_rx_release=N rx_urbs=""
     local sgi_mode="" expected_sgi=N from_fast=0 label_conf=$previous label_bin=$previous_filin
     local ba_batch=0 ba_refill=0 ba_window=0 release_mode="" expected_release=N rtw_probe=0 pollout_qos=0 ht40_mcs7=0 rtw_dir rtw_base expect_ht40=N m
     if [[ $mode == restore-auto ]]; then
@@ -517,7 +542,7 @@ main() {
         return
     fi
     if [[ $mode == restore ]]; then restore; return; fi
-    [[ $mode == check || $mode == run ]] || die 'Uso: ensayo_ba.sh {check | run UID PIN_SHA256} [--from-fast] [--rx-batch8] [--rx-ack-buffer] [--rx-ack-control | --rx-ack-release] [--rtw88-probe [--pollout-qos | --ht40-mcs7 [(--usb-control | --usb-release) [--sgi-control | --sgi40]] [--ba-window] [--ba-refill] [--ba-batch10]]] | restore'
+    [[ $mode == check || $mode == run ]] || die 'Uso: ensayo_ba.sh {check | run UID PIN_SHA256} [--from-fast] [--rx-batch8] [--rx-ack-buffer] [--rx-ack-control | --rx-ack-release [--rx-urbs=4|--rx-urbs=12]] [--rtw88-probe [--pollout-qos | --ht40-mcs7 [(--usb-control | --usb-release) [--sgi-control | --sgi40]] [--ba-window] [--ba-refill] [--ba-batch10]]] | restore'
     local video_sha='' manual=0 ba_start=0 rx_batch=0 rx_ack_buffer=0
     if (( $# )); then shift; fi
     if [[ $mode == run ]]; then
@@ -536,6 +561,9 @@ main() {
             --ba-start) (( ! ba_start )) || die 'Opción repetida: --ba-start'; ba_start=1 ;;
             --rx-batch8) (( ! rx_batch )) || die 'Opción repetida: --rx-batch8'; rx_batch=1 ;;
             --rx-ack-buffer) (( ! rx_ack_buffer )) || die 'Opción repetida: --rx-ack-buffer'; rx_ack_buffer=1 ;;
+            --rx-urbs=4|--rx-urbs=12)
+                [[ -z $rx_urbs ]] || die 'Selecciona una única profundidad USB RX'
+                rx_urbs=${1#*=} ;;
             --rx-ack-control|--rx-ack-release)
                 [[ -z $rx_release ]] || die 'Selecciona un único modo de liberación de ACK'
                 if [[ $1 == --rx-ack-release ]]; then rx_release=1 expected_rx_release=Y; else rx_release=0; fi ;;
@@ -567,6 +595,7 @@ main() {
         [[ $release_mode == release ]] || die 'La liberación de ACK requiere --usb-release'
         [[ -z $sgi_mode ]] || die 'La liberación de ACK es incompatible con SGI'
     fi
+    [[ -z $rx_urbs || $rx_release == 1 ]] || die '--rx-urbs requiere --rx-ack-release'
     [[ $ba_refill == 0 || $release_mode == release ]] || die '--ba-refill requiere --usb-release'
     [[ $ba_batch == 0 || $release_mode == release ]] || die '--ba-batch10 requiere --usb-release'
     (( ! ba_start || ba_batch )) || die '--ba-start requiere --ba-batch10'
@@ -583,6 +612,10 @@ main() {
         ko=$rtw_base/mac80211/net/mac80211/mac80211.ko
         # La variante de recepción reutiliza mac80211 del perfil USB.
         if [[ $rx_release ]]; then rtw_base=$repo/target/diagnostico/rtw88-rx-ack; fi
+        if [[ $rx_urbs ]]; then
+            ko=$repo/target/diagnostico/mac80211-rx-ack-queues/mac80211/net/mac80211/mac80211.ko
+            rtw_base=$repo/target/diagnostico/rtw88-rx-multi
+        fi
         rtw_dir=$rtw_base/rtw88/drivers/net/wireless/realtek/rtw88
     fi
     check_artifacts "$ko" "$binary" "$rtw_probe"
@@ -621,9 +654,9 @@ main() {
         [[ -f $previous && -x $previous_filin && $(prop "$usb" BindReadOnlyPaths) == "$previous_filin:$filin_dst:rbind" ]] ||
             die 'Se requiere el perfil histórico o --from-fast'
     fi
-    [[ ! -e $resume && ! -e /run/hytsidrop-vht80 && ! -e $state && ! -e $trace_dir && ! -e $override && ! -L $override && ! -e $params/ibss_sta_register &&
-       ! -e $params/ibss_tx_ba && ! -e $rtw_param && ! -e $rtw_ht40_param && ! -e $rtw_release_param && ! -e $rtw_diag_param && ! -e $rtw_sgi_param && ! -e $rtw_rx_param && -x $filin_dst &&
-       -z $(prop "$usb" BindPaths) ]] ||
+    [[ ! -e $resume && ! -e /run/hytsidrop-vht80 && ! -e $state && ! -e $trace_dir &&
+       ! -e $override && ! -L $override && -x $filin_dst && -z $(prop "$usb" BindPaths) ]] &&
+        ! experimental_stack_loaded ||
         die 'El estado del módulo o los drop-ins difieren del inicial'
     ready || die 'USB o sus procesos locales no están listos'
     if ((ht40_mcs7)); then usb_ht40_ok || die 'La USB no está en 149/HT40+'; fi
@@ -684,11 +717,19 @@ main() {
     systemctl stop "$usb"
     touch "$state/swapping"
     unload_stack
-    insmod "$state/mac80211.ko" ibss_sta_register=1
+    local -a mac_options=(ibss_sta_register=1)
+    if [[ $rx_urbs ]]; then mac_options+=(awdl_rx_ack_queues=1); fi
+    insmod "$state/mac80211.ko" "${mac_options[@]}"
     [[ -e $params/ibss_tx_ba && $(< "$params/ibss_sta_register") == Y && -z $(< "$params/ibss_tx_ba") ]] ||
         die 'El módulo experimental no arrancó con parámetros esperados'
     if ((rtw_probe)); then
-        load_rtw_probe "$state/rtw88" "$ht40_mcs7" "$release_mode" "$sgi_mode" "$rx_release" || die 'No se pudo cargar el juego rtw88 experimental'
+        load_rtw_probe "$state/rtw88" "$ht40_mcs7" "$release_mode" "$sgi_mode" "$rx_release" "$rx_urbs" || die 'No se pudo cargar el juego rtw88 experimental'
+        if [[ $rx_urbs ]]; then
+            [[ -r $rx_queues_param && $(< "$rx_queues_param") == Y &&
+               -r $rx_urbs_param && $(< "$rx_urbs_param") == "$rx_urbs" ]] ||
+                die 'Modo de colas RX inesperado'
+            log "BA RX: awdl_rx_urbs=$rx_urbs awdl_rx_ack_queues=Y"
+        fi
         [[ -r $rtw_param && $(< "$rtw_param") == Y ]] || die 'Sonda rtw88 no activada'
         if ((ht40_mcs7)); then expect_ht40=Y; fi
         [[ -r $rtw_ht40_param && $(< "$rtw_ht40_param") == "$expect_ht40" ]] || die 'Modo HT40 MCS7 inesperado'
@@ -754,7 +795,7 @@ main() {
         snapshot_rtw_probe
     fi
     start_ba_trace "${path##*/}"
-    register_live "$uid" "$pin" "$ht40_mcs7" "$video_sha" "$manual" "$rx_release"
+    register_live "$uid" "$pin" "$ht40_mcs7" "$video_sha" "$manual" "$rx_release" "$rx_urbs"
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
