@@ -1,0 +1,492 @@
+--- /dev/null
++++ b/drivers/net/wireless/realtek/rtw88/awdl_rx_ack.h
+@@ -0,0 +1,60 @@
++/* SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause */
++#ifndef __RTW88_AWDL_RX_ACK_H_
++#define __RTW88_AWDL_RX_ACK_H_
++
++enum rtw_awdl_rx_ack_action {
++	RTW_AWDL_RX_ACK_NONE,
++	RTW_AWDL_RX_ACK_REPORT,
++	RTW_AWDL_RX_ACK_RELEASE,
++};
++
++struct rtw_awdl_rx_ack_flow {
++	int monitor_ifindex;
++	u8 local_mac[6], peer_mac[6];
++	u8 local_ip[16], peer_ip[16];
++	u16 remote_port;
++};
++
++/* Match only the exact layout built by filin: non-QoS, SNAP/AWDL, IPv6
++ * directly followed by TCP. Unknown layouts take the normal driver path.
++ */
++static inline bool
++rtw_awdl_rx_ack_frame(const u8 *frame, unsigned int len,
++		     const struct rtw_awdl_rx_ack_flow *flow)
++{
++	static const u8 bssid[] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
++	static const u8 snap[] = { 0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2,
++				  0x08, 0x00, 0x03, 0x04 };
++	static const u8 awdl_type[] = { 0x00, 0x00, 0x86, 0xdd };
++	const unsigned int ip_offset = 24 + 16;
++	const unsigned int tcp_offset = ip_offset + 40;
++	const u8 *ip, *tcp;
++	unsigned int tcp_len;
++
++	if (len < tcp_offset + 20 || len > tcp_offset + 60)
++		return false;
++	/* Frame Control: plain data, allow only Retry; no fragments. */
++	if (frame[0] != 0x08 || (frame[1] & ~0x08) || (frame[22] & 0x0f) ||
++	    memcmp(frame + 4, flow->peer_mac, sizeof(bssid)) ||
++	    memcmp(frame + 10, flow->local_mac, sizeof(bssid)) ||
++	    memcmp(frame + 16, bssid, sizeof(bssid)) ||
++	    memcmp(frame + 24, snap, sizeof(snap)) ||
++	    memcmp(frame + 36, awdl_type, sizeof(awdl_type)))
++		return false;
++
++	ip = frame + ip_offset;
++	tcp = frame + tcp_offset;
++	tcp_len = (ip[4] << 8) | ip[5];
++	if ((ip[0] >> 4) != 6 || ip[6] != 6 || tcp_len != len - tcp_offset ||
++	    memcmp(ip + 8, flow->local_ip, sizeof(flow->local_ip)) ||
++	    memcmp(ip + 24, flow->peer_ip, sizeof(flow->peer_ip)))
++		return false;
++
++	/* ACK alone, plus optional ECE/CWR and options; never TCP data. */
++	return ((tcp[0] << 8) | tcp[1]) == 8771 &&
++	       ((tcp[2] << 8) | tcp[3]) == flow->remote_port &&
++	       (tcp[12] >> 4) * 4U == tcp_len && !(tcp[12] & 0x0f) &&
++	       (tcp[13] & 0x3f) == 0x10;
++}
++
++#endif
+--- a/drivers/net/wireless/realtek/rtw88/main.h
++++ b/drivers/net/wireless/realtek/rtw88/main.h
+@@ -16,6 +16,7 @@
+ #include <linux/workqueue.h>
+ 
+ #include "util.h"
++#include "awdl_rx_ack.h"
+ 
+ #define RTW_MAX_MAC_ID_NUM		32
+ #define RTW_MAX_SEC_CAM_NUM		32
+@@ -637,6 +638,7 @@
+ 	bool bt_null;
+ 	bool awdl_ht40_selected;
+ 	bool awdl_usb_release;
++	u8 awdl_rx_ack;
+ };
+ 
+ struct rtw_rx_pkt_stat {
+@@ -2165,6 +2167,15 @@
+ 		atomic64_t c2h_latency[12], purge_age[12];
+ 	} awdl_ba;
+ 
++	struct {
++		spinlock_t lock;
++		struct rtw_awdl_rx_ack_flow flow;
++		atomic64_t matched, skip_owner, skip_feedback, selected;
++		atomic64_t usb_ok, usb_err, usb_submit_err, sock_truesize;
++		atomic64_t report_queued, report_c2h, report_purged;
++		atomic64_t last_purge_ns, purge_age[12];
++	} awdl_rx_ack;
++
+ 	/* hci related data, must be last */
+ 	u8 priv[] __aligned(sizeof(void *));
+ };
+@@ -2286,8 +2297,8 @@
+ void rtw_core_stop(struct rtw_dev *rtwdev);
+ int rtw_chip_info_setup(struct rtw_dev *rtwdev);
+ /* Refuse mixed stock/experimental HCI modules: priv[] moved above. */
+-int rtw_core_init_awdl_ba_usb_release(struct rtw_dev *rtwdev);
+-#define rtw_core_init rtw_core_init_awdl_ba_usb_release
++int rtw_core_init_awdl_rx_ack(struct rtw_dev *rtwdev);
++#define rtw_core_init rtw_core_init_awdl_rx_ack
+ void rtw_core_deinit(struct rtw_dev *rtwdev);
+ int rtw_register_hw(struct rtw_dev *rtwdev, struct ieee80211_hw *hw);
+ void rtw_unregister_hw(struct rtw_dev *rtwdev, struct ieee80211_hw *hw);
+--- a/drivers/net/wireless/realtek/rtw88/tx.c
++++ b/drivers/net/wireless/realtek/rtw88/tx.c
+@@ -2,7 +2,10 @@
+ /* Copyright(c) 2018-2019  Realtek Corporation
+  */
+ 
++#include <linux/capability.h>
+ #include <linux/debugfs.h>
++#include <linux/hex.h>
++#include <linux/inet.h>
+ #include <linux/math64.h>
+ #include <linux/moduleparam.h>
+ #include <linux/seq_file.h>
+@@ -27,6 +30,10 @@
+ static bool awdl_ba_usb_release;
+ module_param(awdl_ba_usb_release, bool, 0444);
+ MODULE_PARM_DESC(awdl_ba_usb_release, "Retire AWDL BA HT40 monitor data at USB completion without TX feedback");
++
++static bool awdl_rx_ack_release;
++module_param(awdl_rx_ack_release, bool, 0444);
++MODULE_PARM_DESC(awdl_rx_ack_release, "Retire the armed AWDL TCP ACK flow at USB completion (otherwise observe)");
+ 
+ static bool awdl_ba_report_diag;
+ module_param(awdl_ba_report_diag, bool, 0444);
+@@ -106,6 +113,113 @@
+ 		rtwdev->chip->id == RTW_CHIP_TYPE_8821C &&
+ 		rtwdev->hci.type == RTW_HCI_TYPE_USB;
+ 	rtwdev->awdl_ba.report_diag = rtwdev->awdl_ba.enabled && awdl_ba_report_diag;
++	spin_lock_init(&rtwdev->awdl_rx_ack.lock);
++}
++
++/* The injector passes mon0 to mac80211; control.vif may instead be the
++ * joined IBSS selected by mac80211 using addr2. Verify both independently.
++ */
++static bool rtw_awdl_rx_ack_monitor(struct rtw_dev *rtwdev,
++				     const struct rtw_awdl_rx_ack_flow *flow,
++				     const struct sk_buff *skb)
++{
++	struct wiphy *wiphy = rtwdev->hw->wiphy;
++	const struct net_device *dev;
++	const struct wireless_dev *wdev;
++	bool valid;
++
++	rcu_read_lock();
++	dev = dev_get_by_index_rcu(wiphy_net(wiphy), flow->monitor_ifindex);
++	wdev = dev ? dev->ieee80211_ptr : NULL;
++	valid = wdev && (!skb || skb->dev == dev) && netif_running(dev) &&
++		wdev->wiphy == wiphy && wdev->iftype == NL80211_IFTYPE_MONITOR &&
++		!strcmp(dev->name, "mon0") && ether_addr_equal(dev->dev_addr, flow->local_mac);
++	rcu_read_unlock();
++	return valid;
++}
++
++static bool rtw_awdl_rx_ack_ip(const char *text, u8 *addr)
++{
++	const char *end;
++
++	return in6_pton(text, -1, addr, '\0', &end) && !*end &&
++	       addr[0] == 0xfe && (addr[1] & 0xc0) == 0x80;
++}
++
++static ssize_t rtw_awdl_rx_ack_flow_write(struct file *file,
++					  const char __user *user_buf,
++					  size_t count, loff_t *pos)
++{
++	struct rtw_dev *rtwdev = file->private_data;
++	struct rtw_awdl_rx_ack_flow flow = {};
++	char buf[160], *input, *fields[6];
++	unsigned long flags;
++	int i;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (*pos || !count || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, user_buf, count))
++		return -EFAULT;
++	if (memchr(buf, '\0', count))
++		return -EINVAL;
++	buf[count] = '\0';
++	input = strim(buf);
++	if (strcmp(input, "off")) {
++		for (i = 0; i < ARRAY_SIZE(fields); i++) {
++			fields[i] = strsep(&input, " ");
++			if (!fields[i] || !*fields[i])
++				return -EINVAL;
++		}
++		if (input || kstrtoint(fields[0], 10, &flow.monitor_ifindex) ||
++		    flow.monitor_ifindex <= 0 ||
++		    strlen(fields[1]) != 17 || strlen(fields[2]) != 17 ||
++		    !mac_pton(fields[1], flow.local_mac) || !mac_pton(fields[2], flow.peer_mac) ||
++		    !is_valid_ether_addr(flow.local_mac) || !is_valid_ether_addr(flow.peer_mac) ||
++		    ether_addr_equal(flow.local_mac, flow.peer_mac) ||
++		    !rtw_awdl_rx_ack_ip(fields[3], flow.local_ip) ||
++		    !rtw_awdl_rx_ack_ip(fields[4], flow.peer_ip) ||
++		    !memcmp(flow.local_ip, flow.peer_ip, sizeof(flow.local_ip)) ||
++		    kstrtou16(fields[5], 10, &flow.remote_port) || !flow.remote_port)
++			return -EINVAL;
++		if (!rtw_awdl_rx_ack_monitor(rtwdev, &flow, NULL))
++			return -ENODEV;
++	}
++
++	spin_lock_irqsave(&rtwdev->awdl_rx_ack.lock, flags);
++	rtwdev->awdl_rx_ack.flow = flow;
++	spin_unlock_irqrestore(&rtwdev->awdl_rx_ack.lock, flags);
++	*pos += count;
++	return count;
++}
++
++static const struct file_operations rtw_awdl_rx_ack_flow_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = rtw_awdl_rx_ack_flow_write,
++};
++
++static void rtw_awdl_rx_ack_show(struct seq_file *m, struct rtw_dev *rtwdev)
++{
++	typeof(rtwdev->awdl_rx_ack) *p = &rtwdev->awdl_rx_ack;
++
++#define RX_ACK_PRINT(field) seq_printf(m, "rx_ack_" #field " %lld\n", atomic64_read(&p->field))
++	RX_ACK_PRINT(matched);
++	RX_ACK_PRINT(skip_owner);
++	RX_ACK_PRINT(skip_feedback);
++	RX_ACK_PRINT(selected);
++	RX_ACK_PRINT(usb_ok);
++	RX_ACK_PRINT(usb_err);
++	RX_ACK_PRINT(usb_submit_err);
++	RX_ACK_PRINT(sock_truesize);
++	RX_ACK_PRINT(report_queued);
++	RX_ACK_PRINT(report_c2h);
++	RX_ACK_PRINT(report_purged);
++	RX_ACK_PRINT(last_purge_ns);
++#undef RX_ACK_PRINT
++	rtw_awdl_ba_report_show_times(m, "rx_ack_purge_age", p->purge_age,
++				     ARRAY_SIZE(p->purge_age));
+ }
+ 
+ static int rtw_awdl_ba_show(struct seq_file *m, void *unused)
+@@ -165,6 +279,7 @@
+ 		seq_printf(m, "usb_ok_batch_%d %lld\n", i, atomic64_read(&p->usb_batch[i]));
+ 	if (p->report_diag)
+ 		rtw_awdl_ba_report_show(m, rtwdev);
++	rtw_awdl_rx_ack_show(m, rtwdev);
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(rtw_awdl_ba);
+@@ -173,9 +288,12 @@
+ {
+ 	struct dentry *phy = rtwdev->hw->wiphy->debugfsdir;
+ 
+-	if (rtwdev->awdl_ba.enabled && !IS_ERR_OR_NULL(phy))
+-		debugfs_create_file("rtw88_awdl_ba_tx", 0400, phy, rtwdev,
+-				    &rtw_awdl_ba_fops);
++	if (!rtwdev->awdl_ba.enabled || IS_ERR_OR_NULL(phy))
++		return;
++	debugfs_create_file("rtw88_awdl_ba_tx", 0400, phy, rtwdev,
++			    &rtw_awdl_ba_fops);
++	debugfs_create_file("rtw88_awdl_rx_ack_flow", 0200, phy, rtwdev,
++			    &rtw_awdl_rx_ack_flow_fops);
+ }
+ 
+ static
+@@ -390,7 +508,7 @@
+ 	if (rtwdev->awdl_ba.enabled && !skb_queue_empty(&tx_report->queue)) {
+ 		typeof(rtwdev->awdl_ba) *p = &rtwdev->awdl_ba;
+ 		struct sk_buff *skb;
+-		u64 now = p->report_diag ? ktime_get_ns() : 0;
++		u64 now = ktime_get_ns();
+ 
+ 		atomic64_inc(&p->phy_report_purges);
+ 		skb_queue_walk(&tx_report->queue, skb) {
+@@ -398,6 +516,14 @@
+ 				rtw_awdl_ba_report_age(p->purge_age, ARRAY_SIZE(p->purge_age), skb, now);
+ 			if (rtw_awdl_ba_match(rtwdev, skb, 0))
+ 				atomic64_inc(&p->report_purged);
++			if (rtw_awdl_rx_ack_waiting(rtwdev, skb)) {
++				typeof(rtwdev->awdl_rx_ack) *ack = &rtwdev->awdl_rx_ack;
++
++				atomic64_inc(&ack->report_purged);
++				atomic64_set(&ack->last_purge_ns, now);
++				rtw_awdl_ba_report_age(ack->purge_age,
++						       ARRAY_SIZE(ack->purge_age), skb, now);
++			}
+ 		}
+ 		memset(p->pending_sn, 0, sizeof(p->pending_sn));
+ 		if (p->report_diag)
+@@ -428,6 +554,8 @@
+ 		rtw_awdl_ba_peak(&rtwdev->awdl_ba.report_peak, skb_queue_len(&tx_report->queue));
+ 		if (rtw_awdl_ba_match(rtwdev, skb, 0))
+ 			atomic64_inc(&rtwdev->awdl_ba.report_queued);
++		if (rtw_awdl_rx_ack_waiting(rtwdev, skb))
++			atomic64_inc(&rtwdev->awdl_rx_ack.report_queued);
+ 	}
+ 	spin_unlock_irqrestore(&tx_report->q_lock, flags);
+ 
+@@ -490,6 +618,8 @@
+ 				if (rtw_awdl_ba_match(rtwdev, cur, 0))
+ 					atomic64_inc(st ? &rtwdev->awdl_ba.report_fail :
+ 						     &rtwdev->awdl_ba.report_ok);
++				if (rtw_awdl_rx_ack_waiting(rtwdev, cur))
++					atomic64_inc(&rtwdev->awdl_rx_ack.report_c2h);
+ 			}
+ 			rtw_tx_report_tx_status(rtwdev, cur, st == 0);
+ 			break;
+@@ -793,6 +923,69 @@
+ }
+ EXPORT_SYMBOL(rtw_tx_write_data_h2c_get);
+ 
++static bool rtw_awdl_rx_ack_select(struct rtw_dev *rtwdev,
++				  struct ieee80211_sta *sta, struct sk_buff *skb,
++				  struct rtw_tx_pkt_info *pkt_info)
++{
++	const struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	struct ieee80211_vif *vif = info->control.vif;
++	const struct rtw_hal *hal = &rtwdev->hal;
++	const struct wireless_dev *ibss;
++	typeof(rtwdev->awdl_rx_ack) *p = &rtwdev->awdl_rx_ack;
++	struct rtw_awdl_rx_ack_flow flow;
++	unsigned long flags;
++	const u32 required = IEEE80211_TX_CTL_INJECTED | IEEE80211_TX_CTL_NO_ACK |
++			     IEEE80211_TX_CTL_REQ_TX_STATUS;
++
++	if (!rtwdev->awdl_ba.enabled || (info->flags & required) != required ||
++	    (info->flags & (IEEE80211_TX_CTL_TX_OFFCHAN | IEEE80211_TX_CTL_HW_80211_ENCAP |
++			    IEEE80211_TX_CTL_AMPDU | IEEE80211_TX_INTFL_MLME_CONN_TX)) ||
++	    info->band != NL80211_BAND_5GHZ || !vif || !sta || pkt_info->ampdu_en ||
++	    vif->type != NL80211_IFTYPE_ADHOC || !READ_ONCE(vif->cfg.ibss_joined) ||
++	    READ_ONCE(hal->primary_channel) != 149 ||
++	    READ_ONCE(hal->current_channel) != 151 ||
++	    READ_ONCE(hal->current_band_width) != RTW_CHANNEL_WIDTH_40 ||
++	    skb_is_nonlinear(skb) || skb_is_gso(skb))
++		return false;
++
++	spin_lock_irqsave(&p->lock, flags);
++	flow = p->flow;
++	spin_unlock_irqrestore(&p->lock, flags);
++	if (!flow.monitor_ifindex ||
++	    !rtw_awdl_rx_ack_frame(skb->data, skb->len, &flow) ||
++	    !ether_addr_equal(vif->addr, flow.local_mac) ||
++	    !ether_addr_equal(sta->addr, flow.peer_mac))
++		return false;
++
++	ibss = ieee80211_vif_to_wdev(vif);
++	if (!ibss->netdev || strcmp(ibss->netdev->name, "awdlibss0") ||
++	    !rtw_awdl_rx_ack_monitor(rtwdev, &flow, skb))
++		return false;
++
++	atomic64_inc(&p->matched);
++	if (!skb->sk || skb->destructor != sock_wfree ||
++	    skb->sk->sk_family != AF_PACKET || skb->sk->sk_type != SOCK_RAW ||
++	    !net_eq(sock_net(skb->sk), wiphy_net(rtwdev->hw->wiphy))) {
++		atomic64_inc(&p->skip_owner);
++		return false;
++	}
++	if (info->status_data_idr || info->status_data ||
++	    (skb_shinfo(skb)->tx_flags & SKBTX_ANY_TSTAMP) ||
++	    sk_requests_wifi_status(skb->sk)) {
++		atomic64_inc(&p->skip_feedback);
++		return false;
++	}
++
++	/* Only the C2H request and skb retirement policy change. In particular
++	 * keep NO_ACK, REQ_TX_STATUS, the MPDU bytes and the rate/retry policy.
++	 */
++	pkt_info->awdl_rx_ack = awdl_rx_ack_release ? RTW_AWDL_RX_ACK_RELEASE :
++						    RTW_AWDL_RX_ACK_REPORT;
++	if (awdl_rx_ack_release)
++		atomic64_inc(&p->selected);
++	return awdl_rx_ack_release;
++}
++
+ void rtw_tx(struct rtw_dev *rtwdev,
+ 	    struct ieee80211_tx_control *control,
+ 	    struct sk_buff *skb)
+@@ -801,7 +994,8 @@
+ 	int ret;
+ 
+ 	rtw_tx_pkt_info_update(rtwdev, &pkt_info, control->sta, skb);
+-	if (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_REQ_TX_STATUS)
++	if ((IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_REQ_TX_STATUS) &&
++	    !rtw_awdl_rx_ack_select(rtwdev, control->sta, skb, &pkt_info))
+ 		rtw_tx_report_enable(rtwdev, &pkt_info);
+ 	ret = rtw_hci_tx_write(rtwdev, &pkt_info, skb);
+ 	if (ret) {
+@@ -929,7 +1123,8 @@
+ 		atomic64_inc(&rtwdev->awdl_ba.from_txq);
+ 		rtw_awdl_ba_select_ht40(rtwdev, txq, skb, &pkt_info);
+ 	}
+-	rtw_awdl_txq_report(rtwdev, skb, &pkt_info);
++	if (!rtw_awdl_rx_ack_select(rtwdev, txq->sta, skb, &pkt_info))
++		rtw_awdl_txq_report(rtwdev, skb, &pkt_info);
+ 	ret = rtw_hci_tx_write(rtwdev, &pkt_info, skb);
+ 	if (ret) {
+ 		rtw_err(rtwdev, "failed to write TX skb to HCI\n");
+--- a/drivers/net/wireless/realtek/rtw88/tx.h
++++ b/drivers/net/wireless/realtek/rtw88/tx.h
+@@ -83,6 +83,20 @@
+ };
+ 
+ enum rtw_rsvd_packet_type;
++
++/* USB data and the report queue share slot 0. Byte 0 is the report SN;
++ * the optional callback timestamp starts in slot 1.
++ */
++#define RTW_AWDL_RX_ACK_TAG_OFFSET 2
++
++static inline bool rtw_awdl_rx_ack_waiting(struct rtw_dev *rtwdev,
++					  struct sk_buff *skb)
++{
++	const u8 *data = (void *)IEEE80211_SKB_CB(skb)->status.status_driver_data;
++
++	return rtwdev->awdl_ba.enabled &&
++	       data[RTW_AWDL_RX_ACK_TAG_OFFSET] == RTW_AWDL_RX_ACK_REPORT;
++}
+ 
+ static inline bool rtw_awdl_ba_match(struct rtw_dev *rtwdev,
+ 				    struct sk_buff *skb, unsigned int offset)
+--- a/drivers/net/wireless/realtek/rtw88/usb.c
++++ b/drivers/net/wireless/realtek/rtw88/usb.c
+@@ -362,6 +362,20 @@
+ 				atomic64_inc(&p->usb_sock_owned);
+ 				atomic64_add(skb->truesize, &p->usb_sock_truesize);
+ 			}
++			if (tx_data->awdl_rx_ack != RTW_AWDL_RX_ACK_NONE) {
++				typeof(rtwdev->awdl_rx_ack) *ack = &rtwdev->awdl_rx_ack;
++
++				if (urb->status || urb->actual_length != urb->transfer_buffer_length)
++					atomic64_inc(&ack->usb_err);
++				else
++					atomic64_inc(&ack->usb_ok);
++				if (skb->sk && skb->destructor == sock_wfree)
++					atomic64_add(skb->truesize, &ack->sock_truesize);
++				if (tx_data->awdl_rx_ack == RTW_AWDL_RX_ACK_RELEASE) {
++					ieee80211_free_txskb(hw, skb);
++					continue;
++				}
++			}
+ 			if (tx_data->awdl_usb_release) {
+ 				if (urb->status || urb->actual_length != urb->transfer_buffer_length)
+ 					atomic64_inc(&p->usb_release_err);
+@@ -373,6 +387,8 @@
+ 			}
+ 			if (rtwdev->awdl_ba.report_diag)
+ 				rtw_awdl_ba_report_stamp(skb, callback_ns);
++			else if (tx_data->awdl_rx_ack == RTW_AWDL_RX_ACK_REPORT)
++				rtw_awdl_ba_report_stamp(skb, ktime_get_ns());
+ 			rtw_tx_report_enqueue(rtwdev, skb, tx_data->sn);
+ 			continue;
+ 		}
+@@ -512,6 +528,14 @@
+ 	if (ret) {
+ 		if (awdl_count)
+ 			atomic64_add(awdl_count, &rtwdev->awdl_ba.usb_submit_err);
++		if (rtwdev->awdl_ba.enabled) {
++			skb_queue_walk(&txcb->tx_ack_queue, skb_iter) {
++				if (agg_num && skb_iter == skb_head)
++					break;
++				if (rtw_usb_get_tx_data(skb_iter)->awdl_rx_ack)
++					atomic64_inc(&rtwdev->awdl_rx_ack.usb_submit_err);
++			}
++		}
+ 		ieee80211_purge_tx_queue(rtwdev->hw, &txcb->tx_ack_queue);
+ 		kfree(txcb);
+ 		return false;
+@@ -649,6 +673,9 @@
+ 	tx_data = rtw_usb_get_tx_data(skb);
+ 	tx_data->sn = pkt_info->sn;
+ 	tx_data->awdl_usb_release = pkt_info->awdl_usb_release;
++	BUILD_BUG_ON(offsetof(struct rtw_usb_tx_data, awdl_rx_ack) !=
++		     RTW_AWDL_RX_ACK_TAG_OFFSET);
++	tx_data->awdl_rx_ack = pkt_info->awdl_rx_ack;
+ 
+ 	queue = &rtwusb->tx_queue[ep];
+ 	if (rtw_awdl_ba_match(rtwdev, skb, chip->tx_pkt_desc_sz)) {
+--- a/drivers/net/wireless/realtek/rtw88/usb.h
++++ b/drivers/net/wireless/realtek/rtw88/usb.h
+@@ -60,6 +60,7 @@
+ struct rtw_usb_tx_data {
+ 	u8 sn;
+ 	bool awdl_usb_release;
++	u8 awdl_rx_ack;
+ };
+ 
+ struct rtw_usb {
