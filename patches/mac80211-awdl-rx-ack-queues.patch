@@ -1,0 +1,782 @@
+diff --git a/net/mac80211/Makefile b/net/mac80211/Makefile
+--- a/net/mac80211/Makefile
++++ b/net/mac80211/Makefile
+@@ -39,6 +39,7 @@
+ 
+ mac80211-$(CONFIG_MAC80211_LEDS) += led.o
+ mac80211-$(CONFIG_MAC80211_DEBUGFS) += \
++	awdl-ack-queues.o \
+ 	debugfs.o \
+ 	debugfs_sta.o \
+ 	debugfs_netdev.o \
+diff --git a/net/mac80211/awdl-ack-frame.h b/net/mac80211/awdl-ack-frame.h
+new file mode 100644
+--- /dev/null
++++ b/net/mac80211/awdl-ack-frame.h
+@@ -0,0 +1,52 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef MAC80211_AWDL_ACK_FRAME_H
++#define MAC80211_AWDL_ACK_FRAME_H
++
++enum {
++	AWDL_ACK_MIN_LEN = 24 + 16 + 40 + 20,
++	AWDL_ACK_MAX_LEN = 24 + 16 + 40 + 60,
++};
++
++struct awdl_ack_flow {
++	int monitor_ifindex, ibss_ifindex;
++	u8 local_mac[6], peer_mac[6];
++	u8 local_ip[16], peer_ip[16];
++	u16 remote_port;
++};
++
++/* The unencrypted, non-QoS filin format, with no FCS or IPv6 extensions. */
++static inline bool awdl_ack_frame(const u8 *frame, unsigned int len,
++				  const struct awdl_ack_flow *flow)
++{
++	static const u8 bssid[] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
++	static const u8 snap[] = { 0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2,
++				  0x08, 0x00, 0x03, 0x04 };
++	static const u8 awdl_type[] = { 0x00, 0x00, 0x86, 0xdd };
++	const unsigned int ip_offset = 24 + 16, tcp_offset = ip_offset + 40;
++	const u8 *ip, *tcp;
++	unsigned int tcp_len;
++
++	if (len < AWDL_ACK_MIN_LEN || len > AWDL_ACK_MAX_LEN)
++		return false;
++	if (frame[0] != 0x08 || (frame[1] & ~0x08) || (frame[22] & 0x0f) ||
++	    memcmp(frame + 4, flow->peer_mac, 6) ||
++	    memcmp(frame + 10, flow->local_mac, 6) ||
++	    memcmp(frame + 16, bssid, sizeof(bssid)) ||
++	    memcmp(frame + 24, snap, sizeof(snap)) ||
++	    memcmp(frame + 36, awdl_type, sizeof(awdl_type)))
++		return false;
++
++	ip = frame + ip_offset;
++	tcp = frame + tcp_offset;
++	tcp_len = (ip[4] << 8) | ip[5];
++	if ((ip[0] >> 4) != 6 || ip[6] != 6 || tcp_len != len - tcp_offset ||
++	    memcmp(ip + 8, flow->local_ip, 16) ||
++	    memcmp(ip + 24, flow->peer_ip, 16))
++		return false;
++
++	return ((tcp[0] << 8) | tcp[1]) == 8771 &&
++	       ((tcp[2] << 8) | tcp[3]) == flow->remote_port &&
++	       (tcp[12] >> 4) * 4U == tcp_len && !(tcp[12] & 0x0f) &&
++	       (tcp[13] & 0x3f) == 0x10;
++}
++#endif
+diff --git a/net/mac80211/awdl-ack-queues.c b/net/mac80211/awdl-ack-queues.c
+new file mode 100644
+--- /dev/null
++++ b/net/mac80211/awdl-ack-queues.c
+@@ -0,0 +1,397 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/debugfs.h>
++#include <linux/hex.h>
++#include <linux/inet.h>
++#include <linux/module.h>
++#include <linux/seq_file.h>
++#include "ieee80211_i.h"
++
++static bool awdl_rx_ack_queues;
++module_param(awdl_rx_ack_queues, bool, 0444);
++MODULE_PARM_DESC(awdl_rx_ack_queues, "Enable the opt-in AWDL ACK TXQ diagnostic");
++
++static bool awdl_ack_vif(struct ieee80211_vif *vif,
++			 const struct awdl_ack_flow *flow)
++{
++	struct ieee80211_sub_if_data *sdata;
++
++	if (!vif || vif->type != NL80211_IFTYPE_ADHOC ||
++	    !READ_ONCE(vif->cfg.ibss_joined))
++		return false;
++	sdata = vif_to_sdata(vif);
++	return sdata->dev && sdata->dev->ifindex == flow->ibss_ifindex &&
++	       ieee80211_sdata_running(sdata) &&
++	       ether_addr_equal(vif->addr, flow->local_mac);
++}
++
++static bool awdl_ack_monitor(struct ieee80211_local *local,
++			     const struct net_device *dev,
++			     const struct awdl_ack_flow *flow)
++{
++	const struct wireless_dev *wdev = dev ? dev->ieee80211_ptr : NULL;
++
++	return wdev && netif_running(dev) && wdev->wiphy == local->hw.wiphy &&
++	       wdev->iftype == NL80211_IFTYPE_MONITOR &&
++	       ether_addr_equal(dev->dev_addr, flow->local_mac);
++}
++
++static bool awdl_ack_peer(struct sta_info *sta)
++{
++	return sta && READ_ONCE(sta->uploaded) &&
++	       test_sta_flag(sta, WLAN_STA_IBSS_AWDL) &&
++	       test_sta_flag(sta, WLAN_STA_AUTHORIZED);
++}
++
++/* Caller holds RCU. Resolve by ifindex without retaining a netdev pointer. */
++static struct ieee80211_vif *
++awdl_ack_lookup_vif(struct ieee80211_local *local, const struct awdl_ack_flow *flow)
++{
++	const struct net_device *dev;
++
++	dev = dev_get_by_index_rcu(wiphy_net(local->hw.wiphy), flow->ibss_ifindex);
++	if (!dev || !dev->ieee80211_ptr ||
++	    dev->ieee80211_ptr->wiphy != local->hw.wiphy ||
++	    dev->ieee80211_ptr->iftype != NL80211_IFTYPE_ADHOC)
++		return NULL;
++
++	return &IEEE80211_DEV_TO_SUB_IF(dev)->vif;
++}
++
++void awdl_ack_skb(struct ieee80211_local *local, struct ieee80211_vif *vif,
++		  struct sk_buff *skb, unsigned int offset, enum awdl_ack_event event)
++{
++	const struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	struct awdl_ack_probe *probe = &local->awdl_ack;
++	const struct awdl_ack_flow *flow = &probe->flow;
++	const struct net_device *monitor;
++	unsigned long flags;
++
++	if ((event != AWDL_ACK_MONITOR_IN &&
++	     (!vif || vif->type != NL80211_IFTYPE_ADHOC)) ||
++	    !(info->flags & IEEE80211_TX_CTL_INJECTED) ||
++	    skb_is_nonlinear(skb) || skb_is_gso(skb) ||
++	    offset > skb->len || skb->len - offset < AWDL_ACK_MIN_LEN ||
++	    skb->len - offset > AWDL_ACK_MAX_LEN || skb->data[offset] != 0x08)
++		return;
++
++	rcu_read_lock();
++	spin_lock_irqsave(&probe->lock, flags);
++	if (!probe->armed ||
++	    !awdl_ack_frame(skb->data + offset, skb->len - offset, flow))
++		goto out;
++
++	if (event == AWDL_ACK_MONITOR_IN)
++		vif = awdl_ack_lookup_vif(local, flow);
++	monitor = dev_get_by_index_rcu(wiphy_net(local->hw.wiphy),
++				       flow->monitor_ifindex);
++	if (!awdl_ack_vif(vif, flow) ||
++	    skb->dev != monitor || !awdl_ack_monitor(local, monitor, flow) ||
++	    !awdl_ack_peer(sta_info_get(vif_to_sdata(vif), flow->peer_mac)))
++		goto out;
++
++	probe->stats.events[event]++;
++	if (event == AWDL_ACK_MONITOR_READY &&
++	    ((skb->priority & IEEE80211_QOS_CTL_TID_MASK) != 0 ||
++	     vif->hw_queue[skb_get_queue_mapping(skb)] != probe->hwq))
++		probe->stats.queue_mismatch++;
++	if (event == AWDL_ACK_TXQ_DEQUEUED) {
++		codel_tdiff_t elapsed = codel_get_time() - info->control.enqueue_time;
++
++		if (elapsed >= 0) {
++			u64 us = codel_time_to_us(elapsed);
++
++			probe->stats.sojourn_max_us =
++				max(probe->stats.sojourn_max_us, us);
++			probe->stats.sojourn_ge_100ms += us >= 100000;
++			probe->stats.sojourn_ge_500ms += us >= 500000;
++		}
++	}
++out:
++	spin_unlock_irqrestore(&probe->lock, flags);
++	rcu_read_unlock();
++}
++
++void awdl_ack_txq(struct ieee80211_local *local, struct ieee80211_txq *txq,
++		  enum awdl_ack_event event)
++{
++	struct awdl_ack_probe *probe = &local->awdl_ack;
++	struct sta_info *sta;
++	unsigned long flags;
++
++	if (!txq->sta || txq->tid != 0 || txq->vif->type != NL80211_IFTYPE_ADHOC)
++		return;
++	sta = container_of(txq->sta, struct sta_info, sta);
++
++	spin_lock_irqsave(&probe->lock, flags);
++	if (probe->armed && awdl_ack_vif(txq->vif, &probe->flow) &&
++	    awdl_ack_peer(sta) && ether_addr_equal(txq->sta->addr, probe->flow.peer_mac))
++		probe->stats.events[event]++;
++	spin_unlock_irqrestore(&probe->lock, flags);
++}
++
++static void awdl_ack_update_stops(struct awdl_ack_stats *stats,
++				  unsigned long mask, u64 now)
++{
++	unsigned long changed = stats->stop_mask ^ mask;
++	unsigned int reason;
++
++	for_each_set_bit(reason, &changed, IEEE80211_QUEUE_STOP_REASONS) {
++		if (mask & BIT(reason)) {
++			stats->stop_since_ns[reason] = now;
++			stats->stop_count[reason]++;
++		} else {
++			stats->stop_ns[reason] += now - stats->stop_since_ns[reason];
++		}
++	}
++	stats->stop_mask = mask;
++}
++
++void awdl_ack_hw_stop(struct ieee80211_local *local, int queue)
++{
++	struct awdl_ack_probe *probe = &local->awdl_ack;
++
++	lockdep_assert_held(&local->queue_stop_reason_lock);
++	/* Arm and disarm also hold queue_stop_reason_lock. */
++	if (!probe->armed || queue != probe->hwq ||
++	    probe->stats.stop_mask == local->queue_stop_reasons[queue])
++		return;
++
++	spin_lock(&probe->lock);
++	awdl_ack_update_stops(&probe->stats, local->queue_stop_reasons[queue],
++			       ktime_get_ns());
++	spin_unlock(&probe->lock);
++}
++
++static bool awdl_ack_linklocal(const char *text, u8 *addr)
++{
++	const char *end;
++
++	return in6_pton(text, -1, addr, '\0', &end) && !*end &&
++	       addr[0] == 0xfe && (addr[1] & 0xc0) == 0x80;
++}
++
++static int awdl_ack_parse_flow(char *input, struct awdl_ack_flow *flow)
++{
++	char *fields[6];
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(fields); i++) {
++		fields[i] = strsep(&input, " ");
++		if (!fields[i] || !*fields[i])
++			return -EINVAL;
++	}
++	if (input || kstrtoint(fields[0], 10, &flow->monitor_ifindex) ||
++	    flow->monitor_ifindex <= 0 ||
++	    strlen(fields[1]) != 17 || strlen(fields[2]) != 17 ||
++	    !mac_pton(fields[1], flow->local_mac) || !mac_pton(fields[2], flow->peer_mac) ||
++	    !is_valid_ether_addr(flow->local_mac) || !is_valid_ether_addr(flow->peer_mac) ||
++	    ether_addr_equal(flow->local_mac, flow->peer_mac) ||
++	    !awdl_ack_linklocal(fields[3], flow->local_ip) ||
++	    !awdl_ack_linklocal(fields[4], flow->peer_ip) ||
++	    !memcmp(flow->local_ip, flow->peer_ip, sizeof(flow->local_ip)) ||
++	    kstrtou16(fields[5], 10, &flow->remote_port) || !flow->remote_port)
++		return -EINVAL;
++
++	return 0;
++}
++
++static ssize_t awdl_ack_flow_write(struct file *file, const char __user *user_buf,
++				   size_t count, loff_t *pos)
++{
++	struct ieee80211_local *local = file->private_data;
++	struct awdl_ack_probe *probe = &local->awdl_ack;
++	struct net *net = wiphy_net(local->hw.wiphy);
++	struct awdl_ack_flow flow = {};
++	char buf[160], *input;
++	unsigned long flags;
++	int hwq = -1, ret;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (*pos || !count || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, user_buf, count))
++		return -EFAULT;
++	if (memchr(buf, '\0', count))
++		return -EINVAL;
++	buf[count] = '\0';
++	input = strim(buf);
++
++	rcu_read_lock();
++	if (strcmp(input, "off")) {
++		const struct net_device *mon, *ibss;
++		struct ieee80211_sub_if_data *sdata;
++
++		ret = awdl_ack_parse_flow(input, &flow);
++		if (ret)
++			goto out;
++		mon = dev_get_by_index_rcu(net, flow.monitor_ifindex);
++		ibss = dev_get_by_name_rcu(net, "awdlibss0");
++		ret = -ENODEV;
++		if (!awdl_ack_monitor(local, mon, &flow) || strcmp(mon->name, "mon0") ||
++		    !ibss || !ibss->ieee80211_ptr ||
++		    ibss->ieee80211_ptr->wiphy != local->hw.wiphy ||
++		    ibss->ieee80211_ptr->iftype != NL80211_IFTYPE_ADHOC)
++			goto out;
++
++		sdata = IEEE80211_DEV_TO_SUB_IF(ibss);
++		flow.ibss_ifindex = ibss->ifindex;
++		if (!awdl_ack_vif(&sdata->vif, &flow) ||
++		    !awdl_ack_peer(sta_info_get(sdata, flow.peer_mac)))
++			goto out;
++		hwq = READ_ONCE(sdata->vif.hw_queue[IEEE80211_AC_BE]);
++		if (hwq >= local->hw.queues)
++			goto out;
++	}
++
++	spin_lock_irqsave(&local->queue_stop_reason_lock, flags);
++	spin_lock(&probe->lock);
++	if (hwq >= 0) {
++		memset(&probe->stats, 0, sizeof(probe->stats));
++		probe->generation++;
++		probe->hwq = hwq;
++		awdl_ack_update_stops(&probe->stats, local->queue_stop_reasons[hwq],
++				       ktime_get_ns());
++	} else {
++		awdl_ack_update_stops(&probe->stats, 0, ktime_get_ns());
++	}
++	probe->flow = flow;
++	WRITE_ONCE(probe->armed, hwq >= 0);
++	spin_unlock(&probe->lock);
++	spin_unlock_irqrestore(&local->queue_stop_reason_lock, flags);
++	*pos += count;
++	ret = count;
++out:
++	rcu_read_unlock();
++	return ret;
++}
++
++static const struct file_operations awdl_ack_flow_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = awdl_ack_flow_write,
++};
++
++static const char * const awdl_ack_events[] = {
++	[AWDL_ACK_MONITOR_IN] = "monitor_in",
++	[AWDL_ACK_MONITOR_READY] = "monitor_ready",
++	[AWDL_ACK_TXQ_ENQUEUED] = "txq_enqueued",
++	[AWDL_ACK_TXQ_DEQUEUED] = "txq_dequeued",
++	[AWDL_ACK_DRIVER_TXQ] = "driver_txq",
++	[AWDL_ACK_DRIVER_DIRECT] = "driver_direct",
++	[AWDL_ACK_DIRECT_PENDING] = "direct_pending",
++	[AWDL_ACK_STA_PS_BUFFERED] = "sta_ps_buffered",
++	[AWDL_ACK_FQ_DROPPED] = "fq_dropped",
++	[AWDL_ACK_TXQ_WAKE] = "txq_wake",
++	[AWDL_ACK_TXQ_BLOCK_HW] = "txq_block_hw",
++	[AWDL_ACK_TXQ_BLOCK_AQL] = "txq_block_aql",
++	[AWDL_ACK_TXQ_BLOCK_STOP] = "txq_block_stop",
++	[AWDL_ACK_SCHED_BLOCK_AQL] = "sched_block_aql",
++	[AWDL_ACK_SCHED_BLOCK_DEFICIT] = "sched_block_deficit",
++};
++
++static const char * const awdl_ack_reasons[] = {
++	[IEEE80211_QUEUE_STOP_REASON_DRIVER] = "driver",
++	[IEEE80211_QUEUE_STOP_REASON_PS] = "ps",
++	[IEEE80211_QUEUE_STOP_REASON_CSA] = "csa",
++	[IEEE80211_QUEUE_STOP_REASON_AGGREGATION] = "aggregation",
++	[IEEE80211_QUEUE_STOP_REASON_SUSPEND] = "suspend",
++	[IEEE80211_QUEUE_STOP_REASON_SKB_ADD] = "skb_add",
++	[IEEE80211_QUEUE_STOP_REASON_OFFCHANNEL] = "offchannel",
++	[IEEE80211_QUEUE_STOP_REASON_FLUSH] = "flush",
++	[IEEE80211_QUEUE_STOP_REASON_TDLS_TEARDOWN] = "tdls_teardown",
++	[IEEE80211_QUEUE_STOP_REASON_RESERVE_TID] = "reserve_tid",
++	[IEEE80211_QUEUE_STOP_REASON_IFTYPE_CHANGE] = "iftype_change",
++};
++
++static void awdl_ack_show_txq(struct seq_file *m, struct ieee80211_local *local,
++			      const struct awdl_ack_flow *flow)
++{
++	struct ieee80211_vif *vif;
++	struct sta_info *sta;
++	struct ieee80211_txq *txq;
++	unsigned long depth = 0;
++	unsigned int present = 0, stopped = 0, dirty = 0, sta_ps_mask = 0;
++
++	rcu_read_lock();
++	vif = awdl_ack_lookup_vif(local, flow);
++	if (!awdl_ack_vif(vif, flow))
++		goto out;
++	sta = sta_info_get(vif_to_sdata(vif), flow->peer_mac);
++	if (!awdl_ack_peer(sta))
++		goto out;
++	sta_ps_mask = test_sta_flag(sta, WLAN_STA_PS_STA) |
++		      (test_sta_flag(sta, WLAN_STA_PS_DRIVER) << 1) |
++		      (test_sta_flag(sta, WLAN_STA_PS_DELIVER) << 2);
++	txq = sta->sta.txq[0];
++	if (txq) {
++		struct txq_info *txqi = to_txq_info(txq);
++
++		present = 1;
++		spin_lock_bh(&local->fq.lock);
++		depth = txqi->tin.backlog_packets + skb_queue_len(&txqi->frags);
++		stopped = test_bit(IEEE80211_TXQ_STOP, &txqi->flags);
++		dirty = test_bit(IEEE80211_TXQ_DIRTY, &txqi->flags);
++		spin_unlock_bh(&local->fq.lock);
++	}
++out:
++	rcu_read_unlock();
++	seq_printf(m, "txq_present %u\ntxq_depth %lu\ntxq_stopped %u\ntxq_dirty %u\nsta_ps_mask %u\n",
++		   present, depth, stopped, dirty, sta_ps_mask);
++}
++
++static int awdl_ack_queues_show(struct seq_file *m, void *unused)
++{
++	struct ieee80211_local *local = m->private;
++	struct awdl_ack_probe *probe = &local->awdl_ack;
++	struct awdl_ack_stats stats;
++	struct awdl_ack_flow flow;
++	unsigned long flags;
++	u64 now, generation;
++	bool armed;
++	int i;
++
++	BUILD_BUG_ON(ARRAY_SIZE(awdl_ack_events) != AWDL_ACK_EVENTS);
++	BUILD_BUG_ON(ARRAY_SIZE(awdl_ack_reasons) != IEEE80211_QUEUE_STOP_REASONS);
++
++	spin_lock_irqsave(&probe->lock, flags);
++	now = ktime_get_ns();
++	stats = probe->stats;
++	flow = probe->flow;
++	generation = probe->generation;
++	armed = probe->armed;
++	spin_unlock_irqrestore(&probe->lock, flags);
++
++	seq_printf(m, "armed %u\ngeneration %llu\nsample_ns %llu\n",
++		   armed, generation, now);
++	for (i = 0; i < ARRAY_SIZE(awdl_ack_events); i++)
++		seq_printf(m, "%s %llu\n", awdl_ack_events[i], stats.events[i]);
++	seq_printf(m, "hwq_stop_mask %lu\nqueue_mismatch %llu\n",
++		   stats.stop_mask, stats.queue_mismatch);
++	for (i = 0; i < ARRAY_SIZE(awdl_ack_reasons); i++) {
++		u64 ns = stats.stop_ns[i];
++
++		if (stats.stop_mask & BIT(i))
++			ns += now - stats.stop_since_ns[i];
++		seq_printf(m, "hwq_stop_%s_ns %llu\nhwq_stop_%s_count %llu\n",
++			   awdl_ack_reasons[i], ns, awdl_ack_reasons[i],
++			   stats.stop_count[i]);
++	}
++	seq_printf(m, "txq_sojourn_max_us %llu\ntxq_sojourn_ge_100ms %llu\ntxq_sojourn_ge_500ms %llu\n",
++		   stats.sojourn_max_us, stats.sojourn_ge_100ms, stats.sojourn_ge_500ms);
++	awdl_ack_show_txq(m, local, &flow);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(awdl_ack_queues);
++
++void awdl_ack_debugfs_add(struct ieee80211_local *local, struct dentry *phy)
++{
++	if (!awdl_rx_ack_queues)
++		return;
++
++	spin_lock_init(&local->awdl_ack.lock);
++	debugfs_create_file("mac80211_awdl_rx_ack_queues", 0400, phy, local,
++			    &awdl_ack_queues_fops);
++	debugfs_create_file("mac80211_awdl_rx_ack_flow", 0200, phy, local,
++			    &awdl_ack_flow_fops);
++}
+diff --git a/net/mac80211/awdl-ack-queues.h b/net/mac80211/awdl-ack-queues.h
+new file mode 100644
+--- /dev/null
++++ b/net/mac80211/awdl-ack-queues.h
+@@ -0,0 +1,65 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef MAC80211_AWDL_ACK_QUEUES_H
++#define MAC80211_AWDL_ACK_QUEUES_H
++
++#include "awdl-ack-frame.h"
++
++enum awdl_ack_event {
++	AWDL_ACK_MONITOR_IN,
++	AWDL_ACK_MONITOR_READY,
++	AWDL_ACK_TXQ_ENQUEUED,
++	AWDL_ACK_TXQ_DEQUEUED,
++	AWDL_ACK_DRIVER_TXQ,
++	AWDL_ACK_DRIVER_DIRECT,
++	AWDL_ACK_DIRECT_PENDING,
++	AWDL_ACK_STA_PS_BUFFERED,
++	AWDL_ACK_FQ_DROPPED,
++	AWDL_ACK_TXQ_WAKE,
++	AWDL_ACK_TXQ_BLOCK_HW,
++	AWDL_ACK_TXQ_BLOCK_AQL,
++	AWDL_ACK_TXQ_BLOCK_STOP,
++	AWDL_ACK_SCHED_BLOCK_AQL,
++	AWDL_ACK_SCHED_BLOCK_DEFICIT,
++	AWDL_ACK_EVENTS,
++};
++
++#ifdef CONFIG_MAC80211_DEBUGFS
++struct awdl_ack_stats {
++	u64 events[AWDL_ACK_EVENTS];
++	u64 stop_ns[IEEE80211_QUEUE_STOP_REASONS];
++	u64 stop_since_ns[IEEE80211_QUEUE_STOP_REASONS];
++	u64 stop_count[IEEE80211_QUEUE_STOP_REASONS];
++	unsigned long stop_mask;
++	u64 sojourn_max_us, sojourn_ge_100ms, sojourn_ge_500ms;
++	u64 queue_mismatch;
++};
++
++struct awdl_ack_probe {
++	/* Nested inside queue_stop_reason_lock for stop transitions and arm. */
++	spinlock_t lock;
++	struct awdl_ack_flow flow;
++	struct awdl_ack_stats stats;
++	u64 generation;
++	int hwq;
++	bool armed;
++};
++
++#define awdl_ack_enabled(local) unlikely(READ_ONCE((local)->awdl_ack.armed))
++#else
++#define awdl_ack_enabled(local) false
++#endif
++
++struct ieee80211_local;
++struct ieee80211_vif;
++struct ieee80211_txq;
++struct sk_buff;
++struct dentry;
++
++void awdl_ack_debugfs_add(struct ieee80211_local *local, struct dentry *phy);
++void awdl_ack_skb(struct ieee80211_local *local, struct ieee80211_vif *vif,
++		  struct sk_buff *skb, unsigned int offset, enum awdl_ack_event event);
++void awdl_ack_txq(struct ieee80211_local *local, struct ieee80211_txq *txq,
++		  enum awdl_ack_event event);
++void awdl_ack_hw_stop(struct ieee80211_local *local, int queue);
++
++#endif
+diff --git a/net/mac80211/debugfs.c b/net/mac80211/debugfs.c
+--- a/net/mac80211/debugfs.c
++++ b/net/mac80211/debugfs.c
+@@ -651,6 +651,7 @@
+ 		return;
+ 
+ 	local->debugfs.keys = debugfs_create_dir("keys", phyd);
++	awdl_ack_debugfs_add(local, phyd);
+ 
+ 	DEBUGFS_ADD(total_ps_buffered);
+ 	DEBUGFS_ADD(wep_iv);
+diff --git a/net/mac80211/driver-ops.h b/net/mac80211/driver-ops.h
+--- a/net/mac80211/driver-ops.h
++++ b/net/mac80211/driver-ops.h
+@@ -1391,6 +1391,8 @@
+ 		return;
+ 
+ 	trace_drv_wake_tx_queue(local, sdata, txq);
++	if (awdl_ack_enabled(local))
++		awdl_ack_txq(local, &txq->txq, AWDL_ACK_TXQ_WAKE);
+ 	local->ops->wake_tx_queue(&local->hw, &txq->txq);
+ }
+ 
+diff --git a/net/mac80211/ieee80211_i.h b/net/mac80211/ieee80211_i.h
+--- a/net/mac80211/ieee80211_i.h
++++ b/net/mac80211/ieee80211_i.h
+@@ -1379,6 +1379,8 @@
+ 	IEEE80211_QUEUE_STOP_REASONS,
+ };
+ 
++#include "awdl-ack-queues.h"
++
+ #ifdef CONFIG_MAC80211_LEDS
+ struct tpt_led_trigger {
+ 	char name[32];
+@@ -1487,6 +1489,10 @@
+ 	/* also used to protect ampdu_ac_queue and amdpu_ac_stop_refcnt */
+ 	spinlock_t queue_stop_reason_lock;
+ 
++#ifdef CONFIG_MAC80211_DEBUGFS
++	struct awdl_ack_probe awdl_ack;
++#endif
++
+ 	int open_count;
+ 	int monitors, virt_monitors, tx_mntrs;
+ 	/* number of interfaces with corresponding FIF_ flags */
+diff --git a/net/mac80211/tx.c b/net/mac80211/tx.c
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -494,6 +494,9 @@
+ 		info->control.vif = &tx->sdata->vif;
+ 		info->control.flags |= IEEE80211_TX_INTCFL_NEED_TXPROCESSING;
+ 		info->flags &= ~IEEE80211_TX_TEMPORARY_FLAGS;
++		if (awdl_ack_enabled(local))
++			awdl_ack_skb(local, &tx->sdata->vif, tx->skb, 0,
++				     AWDL_ACK_STA_PS_BUFFERED);
+ 		skb_queue_tail(&sta->ps_tx_buf[ac], tx->skb);
+ 		spin_unlock(&sta->ps_lock);
+ 
+@@ -1418,6 +1421,8 @@
+ 	local = vif_to_sdata(txqi->txq.vif)->local;
+ 	hw = &local->hw;
+ 
++	if (awdl_ack_enabled(local))
++		awdl_ack_skb(local, txqi->txq.vif, skb, 0, AWDL_ACK_FQ_DROPPED);
+ 	ieee80211_free_txskb(hw, skb);
+ }
+ 
+@@ -1460,6 +1465,9 @@
+ 	struct ieee80211_local *local;
+ 
+ 	local = container_of(fq, struct ieee80211_local, fq);
++	if (awdl_ack_enabled(local))
++		awdl_ack_skb(local, container_of(tin, struct txq_info, tin)->txq.vif,
++			     skb, 0, AWDL_ACK_FQ_DROPPED);
+ 	ieee80211_free_txskb(&local->hw, skb);
+ }
+ 
+@@ -1474,6 +1482,8 @@
+ 	ieee80211_set_skb_enqueue_time(skb);
+ 
+ 	spin_lock_bh(&fq->lock);
++	if (awdl_ack_enabled(local))
++		awdl_ack_skb(local, txqi->txq.vif, skb, 0, AWDL_ACK_TXQ_ENQUEUED);
+ 	/*
+ 	 * For management frames, don't really apply codel etc.,
+ 	 * we don't want to apply any shaping or anything we just
+@@ -1741,6 +1751,9 @@
+ 				}
+ 			} else {
+ 
++				if (awdl_ack_enabled(local))
++					awdl_ack_skb(local, vif, skb, 0,
++						     AWDL_ACK_DIRECT_PENDING);
+ 				/*
+ 				 * Since queue is stopped, queue up frames for
+ 				 * later transmission from the tx-pending
+@@ -1764,6 +1777,8 @@
+ 		control.sta = sta ? &sta->sta : NULL;
+ 
+ 		__skb_unlink(skb, skbs);
++		if (awdl_ack_enabled(local))
++			awdl_ack_skb(local, vif, skb, 0, AWDL_ACK_DRIVER_DIRECT);
+ 		drv_tx(local, &control, skb);
+ 	}
+ 
+@@ -2410,6 +2425,9 @@
+ 	if (skb_headlen(skb) < len_rthdr + hdrlen)
+ 		goto fail;
+ 
++	if (awdl_ack_enabled(local))
++		awdl_ack_skb(local, NULL, skb, len_rthdr, AWDL_ACK_MONITOR_IN);
++
+ 	/*
+ 	 * Initialize skb->protocol if the injected frame is a data frame
+ 	 * carrying a rfc1042 header
+@@ -2522,6 +2540,8 @@
+ 	/* remove the injection radiotap header */
+ 	skb_pull(skb, len_rthdr);
+ 
++	if (awdl_ack_enabled(local))
++		awdl_ack_skb(local, &sdata->vif, skb, 0, AWDL_ACK_MONITOR_READY);
+ 	ieee80211_xmit(sdata, NULL, skb);
+ 	rcu_read_unlock();
+ 
+@@ -4013,8 +4033,11 @@
+ 
+ 	WARN_ON_ONCE(softirq_count() == 0);
+ 
+-	if (!ieee80211_txq_airtime_check(hw, txq))
++	if (!ieee80211_txq_airtime_check(hw, txq)) {
++		if (awdl_ack_enabled(local))
++			awdl_ack_txq(local, txq, AWDL_ACK_TXQ_BLOCK_AQL);
+ 		return NULL;
++	}
+ 
+ begin:
+ 	spin_lock_irqsave(&local->queue_stop_reason_lock, flags);
+@@ -4022,6 +4045,8 @@
+ 	spin_unlock_irqrestore(&local->queue_stop_reason_lock, flags);
+ 
+ 	if (unlikely(q_stopped)) {
++		if (awdl_ack_enabled(local))
++			awdl_ack_txq(local, txq, AWDL_ACK_TXQ_BLOCK_HW);
+ 		/* mark for waking later */
+ 		set_bit(IEEE80211_TXQ_DIRTY, &txqi->flags);
+ 		return NULL;
+@@ -4038,10 +4063,15 @@
+ 		IEEE80211_SKB_CB(skb)->control.flags &=
+ 			~IEEE80211_TX_INTCFL_NEED_TXPROCESSING;
+ 	} else {
+-		if (unlikely(test_bit(IEEE80211_TXQ_STOP, &txqi->flags)))
++		if (unlikely(test_bit(IEEE80211_TXQ_STOP, &txqi->flags))) {
++			if (awdl_ack_enabled(local))
++				awdl_ack_txq(local, txq, AWDL_ACK_TXQ_BLOCK_STOP);
+ 			goto out;
++		}
+ 
+ 		skb = fq_tin_dequeue(fq, tin, fq_tin_dequeue_func);
++		if (skb && awdl_ack_enabled(local))
++			awdl_ack_skb(local, vif, skb, 0, AWDL_ACK_TXQ_DEQUEUED);
+ 	}
+ 
+ 	if (!skb)
+@@ -4164,7 +4194,7 @@
+ 			goto begin;
+ 		} else {
+ 			info->control.vif = NULL;
+-			return skb;
++			goto deliver;
+ 		}
+ 		break;
+ 	case NL80211_IFTYPE_AP_VLAN:
+@@ -4186,7 +4216,7 @@
+ 		airtime = ieee80211_calc_expected_tx_airtime(hw, vif, txq->sta,
+ 							     skb->len, ampdu);
+ 		if (!airtime)
+-			return skb;
++			goto deliver;
+ 
+ 		airtime = ieee80211_info_set_tx_time_est(info, airtime);
+ 		info->tx_time_mc = !tx.sta;
+@@ -4195,6 +4225,9 @@
+ 						     info->tx_time_mc);
+ 	}
+ 
++deliver:
++	if (awdl_ack_enabled(local))
++		awdl_ack_skb(local, txq->vif, skb, 0, AWDL_ACK_DRIVER_TXQ);
+ 	return skb;
+ 
+ out:
+@@ -4203,7 +4236,9 @@
+ 	if (unlikely(skb && !ieee80211_ibss_tx_ba_skb_allowed(txq, skb)))
+ 		goto drop;
+ 
+-	return skb;
++	if (skb)
++		goto deliver;
++	return NULL;
+ 
+ drop:
+ 	ieee80211_free_txskb(hw, skb);
+@@ -4278,12 +4313,16 @@
+ 	aql_check = ieee80211_txq_airtime_check(hw, &txqi->txq);
+ 	if (aql_check)
+ 		found_eligible_txq = true;
++	else if (awdl_ack_enabled(local))
++		awdl_ack_txq(local, &txqi->txq, AWDL_ACK_SCHED_BLOCK_AQL);
+ 
+ 	if (txqi->txq.sta) {
+ 		struct sta_info *sta = container_of(txqi->txq.sta,
+ 						    struct sta_info, sta);
+ 
+ 		if (ieee80211_sta_deficit(sta, txqi->txq.ac) < 0) {
++			if (awdl_ack_enabled(local))
++				awdl_ack_txq(local, &txqi->txq, AWDL_ACK_SCHED_BLOCK_DEFICIT);
+ 			sta->airtime[txqi->txq.ac].deficit +=
+ 				sta->airtime_weight;
+ 
+diff --git a/net/mac80211/util.c b/net/mac80211/util.c
+--- a/net/mac80211/util.c
++++ b/net/mac80211/util.c
+@@ -468,6 +468,9 @@
+ 	if (local->q_stop_reasons[queue][reason] == 0)
+ 		__clear_bit(reason, &local->queue_stop_reasons[queue]);
+ 
++	if (awdl_ack_enabled(local))
++		awdl_ack_hw_stop(local, queue);
++
+ 	trace_wake_queue(local, queue, reason,
+ 			 local->q_stop_reasons[queue][reason]);
+ 
+@@ -529,6 +532,8 @@
+ 			 local->q_stop_reasons[queue][reason]);
+ 
+ 	set_bit(reason, &local->queue_stop_reasons[queue]);
++	if (awdl_ack_enabled(local))
++		awdl_ack_hw_stop(local, queue);
+ }
+ 
+ void ieee80211_stop_queue_by_reason(struct ieee80211_hw *hw, int queue,
